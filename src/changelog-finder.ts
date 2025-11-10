@@ -1,0 +1,336 @@
+import fetch, { Response } from 'node-fetch';
+import { parse } from 'semver';
+import { extractMinVersion } from './version-utils.js';
+import type { PackageWithVersion, PackageWithChangelog, GitHubRepo, GitHubRelease, Repository } from './types.js';
+
+const GITHUB_API = 'https://api.github.com';
+
+interface ChangelogFile {
+  content: string;
+  filename: string;
+}
+
+/**
+ * Extracts GitHub owner/repo from repository URL
+ */
+function extractGitHubRepo(repository?: Repository): GitHubRepo | null {
+  if (!repository || !repository.url) {
+    return null;
+  }
+
+  const url = repository.url;
+  // Handle various formats: git+https://github.com/owner/repo.git, https://github.com/owner/repo, etc.
+  const match = url.match(/github\.com[/:]([^/]+)\/([^/]+?)(?:\.git)?$/);
+  
+  if (match) {
+    return {
+      owner: match[1],
+      repo: match[2],
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Checks if a GitHub API response indicates rate limiting
+ */
+function checkRateLimit(response: Response): void {
+  if (response.status === 403) {
+    const rateLimitRemaining = response.headers.get('x-ratelimit-remaining');
+    const rateLimitReset = response.headers.get('x-ratelimit-reset');
+    
+    if (rateLimitRemaining === '0' || parseInt(rateLimitRemaining || '0', 10) === 0) {
+      let message = 'GitHub API rate limit exceeded.';
+      
+      if (rateLimitReset) {
+        const resetDate = new Date(parseInt(rateLimitReset, 10) * 1000);
+        const minutesUntilReset = Math.ceil((resetDate.getTime() - Date.now()) / 60000);
+        message += ` Rate limit resets in ${minutesUntilReset} minute${minutesUntilReset !== 1 ? 's' : ''}.`;
+      }
+      
+      message += ' Consider setting DEP_NEWS_GITHUB_TOKEN.';
+      throw new Error(message);
+    }
+  }
+}
+
+/**
+ * Fetches GitHub releases for a repository
+ */
+async function fetchGitHubReleases(owner: string, repo: string, githubToken: string | null = null): Promise<GitHubRelease[] | null> {
+  try {
+    const headers: Record<string, string> = {
+      'Accept': 'application/vnd.github.v3+json',
+      'User-Agent': 'dependency-news-cli',
+    };
+
+    if (githubToken) {
+      headers['Authorization'] = `Bearer ${githubToken}`;
+    }
+
+    const response = await fetch(
+      `${GITHUB_API}/repos/${owner}/${repo}/releases`,
+      { headers }
+    );
+
+    // Check for rate limiting before processing response
+    checkRateLimit(response);
+
+    if (!response.ok) {
+      if (response.status === 404) {
+        return null; // No releases found
+      }
+      throw new Error(`GitHub API error: ${response.statusText}`);
+    }
+
+    return await response.json() as GitHubRelease[];
+  } catch (error) {
+    // Re-throw rate limit errors as-is
+    if (error instanceof Error && error.message.includes('rate limit')) {
+      throw error;
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`Failed to fetch releases: ${message}`);
+  }
+}
+
+/**
+ * Fetches CHANGELOG.md content from GitHub
+ */
+async function fetchChangelogFile(owner: string, repo: string, githubToken: string | null = null): Promise<ChangelogFile | null> {
+  const changelogNames = ['CHANGELOG.md', 'CHANGES.md', 'HISTORY.md', 'CHANGELOG.txt'];
+  
+  const headers: Record<string, string> = {
+    'Accept': 'application/vnd.github.v3+json',
+    'User-Agent': 'dependency-news-cli',
+  };
+
+  if (githubToken) {
+    headers['Authorization'] = `Bearer ${githubToken}`;
+  }
+
+  for (const filename of changelogNames) {
+    try {
+      const response = await fetch(
+        `${GITHUB_API}/repos/${owner}/${repo}/contents/${filename}`,
+        { headers }
+      );
+
+      // Check for rate limiting before processing response
+      checkRateLimit(response);
+
+      if (response.ok) {
+        const data = await response.json() as { content?: string; encoding?: string };
+        if (data.content) {
+          // Decode base64 content
+          const content = Buffer.from(data.content, 'base64').toString('utf-8');
+          return { content, filename };
+        }
+      }
+    } catch (error) {
+      // Re-throw rate limit errors
+      if (error instanceof Error && error.message.includes('rate limit')) {
+        throw error;
+      }
+      // Continue to next filename for other errors
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Filters releases/changelog entries between currentVersion and latestVersion
+ */
+function filterChangelogRange(
+  content: GitHubRelease[] | string,
+  currentVersion: string,
+  latestVersion: string,
+  isReleases = false
+): GitHubRelease[] | string | null {
+  if (!content) return null;
+
+  try {
+    const currentMin = extractMinVersion(currentVersion);
+    const current = parse(currentMin);
+    const latest = parse(latestVersion);
+
+    if (!current || !latest) {
+      return content; // Return all if we can't parse versions
+    }
+
+    if (isReleases && Array.isArray(content)) {
+      // Filter releases array
+      return content.filter(release => {
+        const releaseVersion = parse(release.tag_name?.replace(/^v/, ''));
+        if (!releaseVersion) return false;
+        return releaseVersion.compare(current) > 0 && releaseVersion.compare(latest) <= 0;
+      });
+    } else if (typeof content === 'string') {
+      // For changelog files, we'll extract sections between versions
+      // This is a simplified version - could be enhanced with better parsing
+      const lines = content.split('\n');
+      const relevantLines: string[] = [];
+      let inRange = false;
+
+      for (const line of lines) {
+        // Look for version headers (e.g., ## 1.2.3, [1.2.3], etc.)
+        const versionMatch = line.match(/(\d+\.\d+\.\d+)/);
+        if (versionMatch) {
+          const lineVersion = parse(versionMatch[1]);
+          if (lineVersion) {
+            if (lineVersion.compare(latest) <= 0 && lineVersion.compare(current) > 0) {
+              inRange = true;
+              relevantLines.push(line);
+            } else if (lineVersion.compare(current) <= 0) {
+              break; // We've gone past the current version
+            } else {
+              inRange = false;
+            }
+          }
+        } else if (inRange) {
+          relevantLines.push(line);
+        }
+      }
+
+      return relevantLines.length > 0 ? relevantLines.join('\n') : content;
+    }
+    
+    return content;
+  } catch (error) {
+    return content; // Return all if parsing fails
+  }
+}
+
+/**
+ * Finds changelog information for a package
+ */
+export async function findChangelog(
+  packageInfo: PackageWithVersion,
+  githubToken: string | null = null
+): Promise<PackageWithChangelog> {
+  const { currentVersion, latestVersion, repository } = packageInfo;
+
+  if (!repository || !latestVersion) {
+    return {
+      ...packageInfo,
+      changelog: null,
+      changelogSource: null,
+      changelogUrl: null,
+    };
+  }
+
+  const githubRepo = extractGitHubRepo(repository);
+  
+  if (!githubRepo) {
+    return {
+      ...packageInfo,
+      changelog: null,
+      changelogSource: null,
+      changelogUrl: null,
+    };
+  }
+
+  const { owner, repo } = githubRepo;
+
+  // Try releases first
+  try {
+    const releases = await fetchGitHubReleases(owner, repo, githubToken);
+    
+    if (releases && releases.length > 0) {
+      const filteredReleases = filterChangelogRange(releases, currentVersion, latestVersion, true);
+      
+      if (filteredReleases && Array.isArray(filteredReleases) && filteredReleases.length > 0) {
+        // Combine release notes
+        const releaseNotes = filteredReleases
+          .map(r => `## ${r.tag_name}\n\n${r.body || 'No release notes'}`)
+          .join('\n\n---\n\n');
+
+        return {
+          ...packageInfo,
+          changelog: releaseNotes,
+          changelogSource: 'releases',
+          changelogUrl: `https://github.com/${owner}/${repo}/releases`,
+        };
+      }
+    }
+  } catch (error) {
+    // If it's a rate limit error, re-throw it
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    if (errorMessage.includes('rate limit')) {
+      throw error;
+    }
+    // Fall through to changelog file for other errors
+  }
+
+  // Fallback to CHANGELOG.md
+  try {
+    const changelogFile = await fetchChangelogFile(owner, repo, githubToken);
+    
+    if (changelogFile) {
+      const filteredContent = filterChangelogRange(
+        changelogFile.content,
+        currentVersion,
+        latestVersion,
+        false
+      );
+
+      return {
+        ...packageInfo,
+        changelog: typeof filteredContent === 'string' ? filteredContent : changelogFile.content,
+        changelogSource: 'changelog',
+        changelogUrl: `https://github.com/${owner}/${repo}/blob/main/${changelogFile.filename}`,
+      };
+    }
+  } catch (error) {
+    // If it's a rate limit error, re-throw it
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    if (errorMessage.includes('rate limit')) {
+      throw error;
+    }
+    // No changelog found for other errors
+  }
+
+  return {
+    ...packageInfo,
+    changelog: null,
+    changelogSource: null,
+    changelogUrl: `https://github.com/${owner}/${repo}`,
+  };
+}
+
+/**
+ * Finds changelogs for multiple packages
+ */
+export async function findChangelogs(
+  packages: PackageWithVersion[],
+  githubToken: string | null = null
+): Promise<PackageWithChangelog[]> {
+  const results = await Promise.allSettled(
+    packages.map(pkg => findChangelog(pkg, githubToken))
+  );
+
+  // Check if any failures are rate limit errors - if so, throw immediately
+  for (const result of results) {
+    if (result.status === 'rejected') {
+      const errorMessage = result.reason instanceof Error ? result.reason.message : String(result.reason);
+      if (errorMessage.includes('rate limit')) {
+        throw result.reason;
+      }
+    }
+  }
+
+  return results.map((result, index) => {
+    if (result.status === 'fulfilled') {
+      return result.value;
+    } else {
+      const errorMessage = result.reason instanceof Error ? result.reason.message : String(result.reason);
+      return {
+        ...packages[index],
+        changelog: null,
+        error: errorMessage,
+      };
+    }
+  });
+}

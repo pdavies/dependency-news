@@ -1,0 +1,8 @@
+{
+  "openai": {
+    "apiKey": "your-openai-api-key-here"
+  },
+  "github": {
+    "token": "your-github-token-here"
+  }
+}
