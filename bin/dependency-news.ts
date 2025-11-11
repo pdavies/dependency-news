@@ -2,12 +2,31 @@
 
 import { Command } from 'commander';
 import chalk from 'chalk';
+import { createInterface } from 'readline';
 import { discoverDependencies } from '../src/dependency-discovery.js';
 import { resolveLatestVersions } from '../src/version-resolver.js';
 import { findChangelogs } from '../src/changelog-finder.js';
 import { summarizeChangelogs, getSemverType, getTokenUsage } from '../src/llm-summarizer.js';
 import { formatReport } from '../src/output-formatter.js';
 import { loadConfig, getApiKey, getGitHubToken, getModel, DEFAULT_MODEL } from '../src/config.js';
+
+/**
+ * Prompts the user for confirmation
+ */
+function promptUser(question: string): Promise<boolean> {
+  const rl = createInterface({
+    input: process.stdin,
+    output: process.stdout,
+  });
+
+  return new Promise((resolve) => {
+    rl.question(question, (answer) => {
+      rl.close();
+      const normalized = answer.trim().toLowerCase();
+      resolve(normalized === 'y' || normalized === 'yes');
+    });
+  });
+}
 
 const program = new Command();
 
@@ -21,9 +40,8 @@ program
   .option('-a, --all', 'Show complete changelogs instead of summaries (skips LLM summarization)')
   .action(async (options: { packageJson?: string; color?: boolean; model?: string; all?: boolean }) => {
     try {
-      // Experimental warning preamble
       console.log(chalk.yellow.bold('\n⚠️  WARNING'));
-      console.log(chalk.yellow('   This tool is experimental and should not be relied upon to show important updates correctly. It especially should not be relied upon to monitor for security updates.\n'));
+      console.log(chalk.yellow('   This tool is experimental and should not be relied upon to correctly surface important updates.\n'));
 
       const config = loadConfig();
       const githubToken = getGitHubToken(config) || null;
@@ -31,9 +49,15 @@ program
         console.warn(chalk.yellow.bold('\n⚠️  WARNING: No GitHub token found!'));
         console.warn(chalk.yellow('   Without a GitHub token, you are limited to 60 API requests per hour.'));
         console.warn(chalk.yellow('   This will likely cause rate limiting errors when fetching changelogs.'));
-        console.warn(chalk.yellow('   Set DEP_NEWS_GITHUB_TOKEN environment variable or add it to your config file.'));
+        console.warn(chalk.yellow('   Set DEP_NEWS_GITHUB_TOKEN in your environment or add it to your config file.'));
         console.warn(chalk.yellow('   To create a token, go to:'));
         console.warn(chalk.yellow('   🔗 https://github.com/settings/personal-access-tokens'));
+
+        const shouldContinue = await promptUser(chalk.cyan('Continue without a GitHub token? (y/n): '));
+        if (!shouldContinue) {
+          console.log(chalk.gray('Exiting. Set up a GitHub token and try again.'));
+          process.exit(0);
+        }
       }
 
       console.log('🔍 Discovering dependencies...');
@@ -51,19 +75,27 @@ program
       const apiKey = getApiKey(config);
       const model = getModel(config, options.model);
 
+      // Check for API key and prompt if missing (unless --all is explicitly set)
+      if (!apiKey && !options.all) {
+        console.warn(chalk.yellow.bold('\n⚠️  WARNING: No OpenAI API key found!'));
+        console.warn(chalk.yellow('   Without an OpenAI API key, LLM summarization cannot be performed.'));
+        console.warn(chalk.yellow('   Set DEP_NEWS_OPENAI_KEY environment or add it to your config file'));
+        console.warn(chalk.yellow('   to enable summarization. See README.md for configuration details.'));
+        console.warn(chalk.yellow('\n   You can continue without summarization (will show full changelogs),'));
+        console.warn(chalk.yellow('   or exit and configure an API key for better results.\n'));
+        
+        const shouldContinue = await promptUser(chalk.cyan('Continue without summarization? (y/n): '));
+        if (!shouldContinue) {
+          console.log(chalk.gray('Exiting. Set up an API key and try again.'));
+          process.exit(0);
+        }
+        console.log(chalk.cyan('📄 Showing complete changelogs (no API key)...\n'));
+      } else if (options.all) {
+        console.log(chalk.cyan('📄 Showing complete changelogs (--all)...\n'));
+      }
+
       console.log('📝 Finding changelogs...');
       const packagesWithChangelogs = await findChangelogs(packagesWithVersions, githubToken);
-
-      const showAll = options.all || !apiKey;
-      
-      if (showAll && !apiKey) {
-        console.warn(chalk.yellow.bold('\n⚠️  No OpenAI API key found.'));
-        console.warn(chalk.yellow('   Falling back to full changelog mode (--all).'));
-        console.warn(chalk.yellow('   Set DEP_NEWS_OPENAI_KEY environment variable or create a config file'));
-        console.warn(chalk.yellow('   to enable LLM summarization. See README.md for configuration details.\n'));
-      } else if (options.all) {
-        console.log(chalk.cyan('📄 Showing complete changelogs (--all flag set, skipping LLM summarization)...\n'));
-      }
 
       if (apiKey && !options.all) {
         console.log(`🤖 Summarizing changes (with ${model})...`);
