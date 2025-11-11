@@ -1,6 +1,6 @@
 {
   "name": "dependency-news",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Find out what's new in your dependencies",
   "type": "module",
   "bin": {

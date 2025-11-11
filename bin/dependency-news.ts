@@ -33,12 +33,13 @@ const program = new Command();
 program
   .name('dependency-news')
   .description('Discover and summarize dependency updates from package.json')
-  .version('0.1.0')
+  .version('0.2.0')
+  .argument('[dependencies...]', 'One or more dependency names to check (if omitted, checks all dependencies)')
   .option('-p, --package-json <path>', 'Path to package.json', 'package.json')
   .option('--no-color', 'Disable colored output')
   .option('-m, --model <model>', `OpenAI model to use (default: ${DEFAULT_MODEL})`)
   .option('-a, --all', 'Show complete changelogs instead of summaries (skips LLM summarization)')
-  .action(async (options: { packageJson?: string; color?: boolean; model?: string; all?: boolean }) => {
+  .action(async (requestedDeps: string[], options: { packageJson?: string; color?: boolean; model?: string; all?: boolean }) => {
     try {
       console.log(chalk.yellow.bold('\n⚠️  WARNING'));
       console.log(chalk.yellow('   This tool is experimental and should not be relied upon to correctly surface important updates.\n'));
@@ -61,11 +62,37 @@ program
       }
 
       console.log('🔍 Discovering dependencies...');
-      const { dependencies } = await discoverDependencies(options.packageJson);
+      const { dependencies: allDependencies } = await discoverDependencies(options.packageJson);
 
-      if (dependencies.length === 0) {
+      if (allDependencies.length === 0) {
         console.log('No dependencies found.');
         process.exit(0);
+      }
+
+      // Filter dependencies if specific ones were provided
+      let dependencies = allDependencies;
+      if (requestedDeps.length > 0) {
+        const requestedNames = requestedDeps.map(d => d.toLowerCase());
+        const filtered = allDependencies.filter(dep => 
+          requestedNames.includes(dep.name.toLowerCase())
+        );
+
+        if (filtered.length === 0) {
+          console.error(chalk.red(`❌ Error: None of the specified dependencies were found in package.json.`));
+          console.error(chalk.yellow(`   Requested: ${requestedDeps.join(', ')}`));
+          console.error(chalk.yellow(`   Available dependencies: ${allDependencies.map(d => d.name).join(', ')}`));
+          process.exit(1);
+        }
+
+        // Check for invalid dependency names
+        const invalidNames = requestedNames.filter(name => 
+          !allDependencies.some(dep => dep.name.toLowerCase() === name)
+        );
+        if (invalidNames.length > 0) {
+          console.warn(chalk.yellow(`⚠️  Warning: The following dependencies were not found: ${invalidNames.join(', ')}`));
+        }
+
+        dependencies = filtered;
       }
 
       console.log(`Found ${dependencies.length} dependencies.`);
