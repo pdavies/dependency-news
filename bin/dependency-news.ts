@@ -28,13 +28,49 @@ function promptUser(question: string): Promise<boolean> {
   });
 }
 
+/**
+ * Parses a dependency argument that may include a version (e.g., "wrangler@4.42" or "@scope/pkg@1.0.0")
+ * Returns { name, version } where version is undefined if not specified
+ */
+function parseDependencyArg(arg: string): { name: string; version?: string } {
+  // Handle scoped packages: @scope/pkg@version
+  if (arg.startsWith('@')) {
+    const slashIndex = arg.indexOf('/');
+    if (slashIndex === -1) {
+      // Just "@something" without slash - treat as name only
+      return { name: arg };
+    }
+    // Find @ after the slash for version
+    const afterSlash = arg.slice(slashIndex + 1);
+    const atIndex = afterSlash.indexOf('@');
+    if (atIndex === -1) {
+      // No version specified: @scope/pkg
+      return { name: arg };
+    }
+    // Has version: @scope/pkg@version
+    const name = arg.slice(0, slashIndex + 1 + atIndex);
+    const version = afterSlash.slice(atIndex + 1);
+    return { name, version: version || undefined };
+  }
+  
+  // Non-scoped package: pkg@version
+  const atIndex = arg.indexOf('@');
+  if (atIndex === -1) {
+    return { name: arg };
+  }
+  return {
+    name: arg.slice(0, atIndex),
+    version: arg.slice(atIndex + 1) || undefined,
+  };
+}
+
 const program = new Command();
 
 program
   .name('dependency-news')
   .description('Discover and summarize dependency updates from package.json')
   .version('0.2.0')
-  .argument('[dependencies...]', 'One or more dependency names to check (if omitted, checks all dependencies)')
+  .argument('[dependencies...]', 'Dependencies to check. Use name@version (e.g., "wrangler@4.42") to specify a base version, or just the name to use the version from package.json')
   .option('-p, --package-json <path>', 'Path to package.json', 'package.json')
   .option('--no-color', 'Disable colored output')
   .option('-m, --model <model>', `OpenAI model to use (default: ${DEFAULT_MODEL})`)
@@ -61,38 +97,65 @@ program
         }
       }
 
-      console.log('🔍 Discovering dependencies...');
-      const { dependencies: allDependencies } = await discoverDependencies(options.packageJson);
+      // Parse dependency arguments to extract any explicit versions
+      const parsedArgs = requestedDeps.map(parseDependencyArg);
+      const allHaveVersions = parsedArgs.length > 0 && parsedArgs.every(p => p.version !== undefined);
 
-      if (allDependencies.length === 0) {
-        console.log('No dependencies found.');
-        process.exit(0);
-      }
+      let dependencies: { name: string; currentVersion: string }[];
 
-      // Filter dependencies if specific ones were provided
-      let dependencies = allDependencies;
-      if (requestedDeps.length > 0) {
-        const requestedNames = requestedDeps.map(d => d.toLowerCase());
-        const filtered = allDependencies.filter(dep => 
-          requestedNames.includes(dep.name.toLowerCase())
-        );
+      if (allHaveVersions) {
+        // All dependencies have explicit versions - no need for package.json
+        dependencies = parsedArgs.map(p => ({
+          name: p.name,
+          currentVersion: p.version!,
+        }));
+      } else {
+        // Need to read package.json for at least some dependencies
+        console.log('🔍 Discovering dependencies from package.json...');
+        const { dependencies: allDependencies } = await discoverDependencies(options.packageJson);
 
-        if (filtered.length === 0) {
-          console.error(chalk.red(`❌ Error: None of the specified dependencies were found in package.json.`));
-          console.error(chalk.yellow(`   Requested: ${requestedDeps.join(', ')}`));
-          console.error(chalk.yellow(`   Available dependencies: ${allDependencies.map(d => d.name).join(', ')}`));
-          process.exit(1);
+        if (allDependencies.length === 0) {
+          console.log('No dependencies found.');
+          process.exit(0);
         }
 
-        // Check for invalid dependency names
-        const invalidNames = requestedNames.filter(name => 
-          !allDependencies.some(dep => dep.name.toLowerCase() === name)
-        );
-        if (invalidNames.length > 0) {
-          console.warn(chalk.yellow(`⚠️  Warning: The following dependencies were not found: ${invalidNames.join(', ')}`));
-        }
+        // Filter dependencies if specific ones were provided
+        if (requestedDeps.length > 0) {
+          const filtered: { name: string; currentVersion: string }[] = [];
+          const notFound: string[] = [];
 
-        dependencies = filtered;
+          for (const parsed of parsedArgs) {
+            if (parsed.version) {
+              // Explicit version provided - use it directly
+              filtered.push({ name: parsed.name, currentVersion: parsed.version });
+            } else {
+              // Look up in package.json
+              const found = allDependencies.find(dep => dep.name.toLowerCase() === parsed.name.toLowerCase());
+              if (found) {
+                filtered.push(found);
+              } else {
+                notFound.push(parsed.name);
+              }
+            }
+          }
+
+          if (filtered.length === 0) {
+            console.error(chalk.red(`❌ Error: None of the specified dependencies were found in package.json.`));
+            console.error(chalk.yellow(`   Requested: ${parsedArgs.map(p => p.name).join(', ')}`));
+            console.error(chalk.yellow(`   Available dependencies: ${allDependencies.map(d => d.name).join(', ')}`));
+            console.error(chalk.yellow(`   Tip: Use name@version syntax to check packages not in package.json`));
+            process.exit(1);
+          }
+
+          if (notFound.length > 0) {
+            console.warn(chalk.yellow(`⚠️  Warning: The following dependencies were not found in package.json: ${notFound.join(', ')}`));
+            console.warn(chalk.yellow(`   Tip: Use name@version syntax to check packages not in package.json`));
+          }
+
+          dependencies = filtered;
+        } else {
+          dependencies = allDependencies;
+        }
       }
 
       console.log(`Found ${dependencies.length} dependencies.`);
