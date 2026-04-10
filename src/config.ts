@@ -12,7 +12,7 @@ const CONFIG_PATHS = [
 /**
  * Default OpenAI model to use
  */
-export const DEFAULT_MODEL = 'gpt-4o-mini';
+export const DEFAULT_MODEL = 'gpt-5.4-mini';
 
 export function loadConfig(): Config {
   for (const configPath of CONFIG_PATHS) {
