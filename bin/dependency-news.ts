@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { Command } from 'commander';
+import { Command, InvalidArgumentError } from 'commander';
 import chalk from 'chalk';
 import { createInterface } from 'readline';
 import { discoverDependencies } from '../src/dependency-discovery.js';
@@ -29,6 +29,14 @@ function promptUser(question: string): Promise<boolean> {
   });
 }
 
+function parseMaxLookback(value: string): number {
+  const parsed = parseInt(value, 10);
+  if (Number.isNaN(parsed) || parsed < 1) {
+    throw new InvalidArgumentError('Must be a positive integer.');
+  }
+  return parsed;
+}
+
 const program = new Command();
 
 program
@@ -40,7 +48,15 @@ program
   .option('--no-color', 'Disable colored output')
   .option('-m, --model <model>', `OpenAI model to use (default: ${DEFAULT_MODEL})`)
   .option('-a, --all', 'Show complete changelogs instead of summaries (skips LLM summarization)')
-  .action(async (requestedDeps: string[], options: { packageJson?: string; color?: boolean; model?: string; all?: boolean }) => {
+  .option(
+    '--max-lookback <n>',
+    'Caps the changelog data processed per dependency, controlling LLM cost for dependencies that are many versions behind. ' +
+      'Measured in chunks of ~8,000 characters; the newest changelog entries are kept and older ones beyond the cap are skipped. ' +
+      'Raise it for more complete coverage of large upgrades, lower it to spend less.',
+    parseMaxLookback,
+    8
+  )
+  .action(async (requestedDeps: string[], options: { packageJson?: string; color?: boolean; model?: string; all?: boolean; maxLookback?: number }) => {
     try {
       console.log(chalk.yellow.bold('\n⚠️  WARNING'));
       console.log(chalk.yellow('   This tool is experimental and should not be relied upon to correctly surface important updates.\n'));
@@ -154,7 +170,9 @@ program
 
       if (apiKey && !options.all) {
         console.log(`🤖 Summarizing changes (with ${model})...`);
-        const packagesWithSummaries = await summarizeChangelogs(packagesWithChangelogs, apiKey, model);
+        const packagesWithSummaries = await summarizeChangelogs(packagesWithChangelogs, apiKey, model, {
+          maxLookback: options.maxLookback,
+        });
         
         console.log(formatReport(packagesWithSummaries, false));
         

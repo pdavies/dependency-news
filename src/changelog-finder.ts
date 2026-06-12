@@ -55,10 +55,63 @@ function checkRateLimit(response: Response): void {
   }
 }
 
+const RELEASES_PER_PAGE = 100;
+const MAX_RELEASE_PAGES = 20;
+
 /**
- * Fetches GitHub releases for a repository
+ * Returns true once a page of releases is entirely at or below the user's
+ * current version of the target package, so pagination can stop.
+ *
+ * Why "entirely", not "first release at or below current": projects publish
+ * maintenance releases of old major lines interleaved (by date) with current
+ * releases — e.g. wrangler@3.114.x backports appear between wrangler@4.x
+ * releases. Stopping at the first release <= current would halt pagination at
+ * such a backport while in-range releases still lie on later pages (this
+ * truncated a wrangler 4.40→4.100 changelog at 4.52). Requiring the whole
+ * page to be at or below current means an old backport only stops us when
+ * nothing newer shares its page — i.e. when we are genuinely past the range.
+ * (A 100-release page containing only old-line releases of the target package
+ * could still stop us early, but that needs a page-sized gap in current-line
+ * releases, which implies a near-dormant package.)
+ *
+ * Releases scoped to other packages in a monorepo are ignored; unscoped tags
+ * are tentatively treated as the target package.
  */
-async function fetchGitHubReleases(owner: string, repo: string, githubToken: string | null = null): Promise<GitHubRelease[] | null> {
+export function hasPagedPastCurrentVersion(
+  releases: GitHubRelease[],
+  packageName: string | null,
+  currentVersion: string
+): boolean {
+  const current = parse(extractMinVersion(currentVersion));
+  if (!current) return false;
+
+  let sawAtOrBelowCurrent = false;
+  for (const release of releases) {
+    const parsed = parseReleaseTag(release.tag_name || '');
+    if (parsed.packageName !== null && parsed.packageName !== packageName) {
+      continue;
+    }
+    const releaseVersion = parse(parsed.version);
+    if (!releaseVersion) continue;
+    if (releaseVersion.compare(current) > 0) {
+      return false;
+    }
+    sawAtOrBelowCurrent = true;
+  }
+  return sawAtOrBelowCurrent;
+}
+
+/**
+ * Fetches GitHub releases for a repository, paginating until the target
+ * package's current version is reached (busy monorepos can push the relevant
+ * releases far past the first page) or MAX_RELEASE_PAGES as a backstop
+ */
+async function fetchGitHubReleases(
+  owner: string,
+  repo: string,
+  githubToken: string | null = null,
+  stopAt?: { packageName: string | null; currentVersion: string }
+): Promise<GitHubRelease[] | null> {
   try {
     const headers: Record<string, string> = {
       'Accept': 'application/vnd.github.v3+json',
@@ -69,22 +122,41 @@ async function fetchGitHubReleases(owner: string, repo: string, githubToken: str
       headers['Authorization'] = `Bearer ${githubToken}`;
     }
 
-    const response = await fetch(
-      `${GITHUB_API}/repos/${owner}/${repo}/releases`,
-      { headers }
-    );
+    const allReleases: GitHubRelease[] = [];
 
-    // Check for rate limiting before processing response
-    checkRateLimit(response);
+    for (let page = 1; page <= MAX_RELEASE_PAGES; page++) {
+      const response = await fetch(
+        `${GITHUB_API}/repos/${owner}/${repo}/releases?per_page=${RELEASES_PER_PAGE}&page=${page}`,
+        { headers }
+      );
 
-    if (!response.ok) {
-      if (response.status === 404) {
-        return null; // No releases found
+      // Check for rate limiting before processing response
+      checkRateLimit(response);
+
+      if (!response.ok) {
+        if (response.status === 404) {
+          return allReleases.length > 0 ? allReleases : null;
+        }
+        // GitHub only exposes the first 1000 list results; a 422 past that
+        // point means we've read everything available, not a failure
+        if (response.status === 422 && allReleases.length > 0) {
+          break;
+        }
+        throw new Error(`GitHub API error: ${response.statusText}`);
       }
-      throw new Error(`GitHub API error: ${response.statusText}`);
+
+      const releases = await response.json() as GitHubRelease[];
+      allReleases.push(...releases);
+
+      if (releases.length < RELEASES_PER_PAGE) {
+        break; // Last page
+      }
+      if (stopAt && hasPagedPastCurrentVersion(releases, stopAt.packageName, stopAt.currentVersion)) {
+        break;
+      }
     }
 
-    return await response.json() as GitHubRelease[];
+    return allReleases.length > 0 ? allReleases : null;
   } catch (error) {
     // Re-throw rate limit errors as-is
     if (error instanceof Error && error.message.includes('rate limit')) {
@@ -282,7 +354,10 @@ export async function findChangelog(
 
   // Try releases first
   try {
-    const releases = await fetchGitHubReleases(owner, repo, githubToken);
+    const releases = await fetchGitHubReleases(owner, repo, githubToken, {
+      packageName: packageInfo.name,
+      currentVersion,
+    });
     
     if (releases && releases.length > 0) {
       const filteredReleases = filterChangelogRange(releases, currentVersion, latestVersion, true, packageInfo.name);

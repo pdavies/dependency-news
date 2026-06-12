@@ -1,6 +1,7 @@
 import chalk from 'chalk';
 import { compareVersions } from './version-utils.js';
-import type { PackageWithSummary, SemverType } from './types.js';
+import { sortChangeItems } from './structured-summary.js';
+import type { ChangeCategory, ChangeItem, PackageWithSummary, SemverType, SummaryCoverage } from './types.js';
 
 /**
  * Formats semver type with color
@@ -25,6 +26,72 @@ function formatVersionRange(currentVersion: string, latestVersion: string, semve
   const versionText = `${currentVersion} → ${latestVersion}`;
   const typeText = formatSemverType(semverType);
   return `${chalk.cyan(versionText)} ${chalk.gray('(')}${typeText}${chalk.gray(')')}`;
+}
+
+/**
+ * Formats a category tag with color (empty for "other")
+ */
+function formatCategoryTag(category: ChangeCategory): string {
+  switch (category) {
+    case 'breaking':
+      return chalk.red.bold('[BREAKING]') + ' ';
+    case 'security':
+      return chalk.magenta.bold('[SECURITY]') + ' ';
+    case 'deprecation':
+      return chalk.yellow.bold('[DEPRECATION]') + ' ';
+    case 'feature':
+      return chalk.green('[FEATURE]') + ' ';
+    case 'fix':
+      return chalk.cyan('[FIX]') + ' ';
+    case 'performance':
+      return chalk.blue('[PERF]') + ' ';
+    default:
+      return '';
+  }
+}
+
+/**
+ * Formats warnings for incomplete summaries so missing data is never silent
+ */
+function formatCoverageNotices(coverage: SummaryCoverage | undefined): string[] {
+  if (!coverage) return [];
+
+  const notices: string[] = [];
+  if (coverage.failedChunks > 0) {
+    notices.push(
+      chalk.yellow(
+        `⚠ Partial summary: ${coverage.failedChunks} of ${coverage.totalChunks} parts of the changelog failed to summarize, so some changes may be missing`
+      )
+    );
+  }
+  if (coverage.clampedByLookback) {
+    const boundary = coverage.oldestVersionConsidered
+      ? `v${coverage.oldestVersionConsidered}`
+      : 'an intermediate version';
+    notices.push(
+      chalk.yellow(
+        `⚠ Only looked as far back as ${boundary} — older changes were skipped (raise --max-lookback to include them)`
+      )
+    );
+  }
+  return notices;
+}
+
+/**
+ * Formats structured change items, most severe first
+ */
+function formatChangeItems(items: ChangeItem[]): string {
+  if (items.length === 0) {
+    return `  ${chalk.gray('No notable changes in this upgrade')}`;
+  }
+
+  return sortChangeItems(items)
+    .map(item => {
+      const tag = formatCategoryTag(item.category);
+      const version = item.version ? chalk.gray(` (v${item.version})`) : '';
+      return `  ${chalk.gray('•')} ${tag}${item.description}${version}`;
+    })
+    .join('\n');
 }
 
 /**
@@ -73,7 +140,7 @@ function formatFullChangelog(changelog: string | null | undefined): string {
  * Formats a single package report
  */
 function formatPackageReport(pkg: PackageWithSummary, showFullChangelog: boolean = false): string | null {
-  const { name, currentVersion, latestVersion, semverType, summary, changelog, changelogUrl, error } = pkg;
+  const { name, currentVersion, latestVersion, semverType, summary, changes, changelog, changelogUrl, error } = pkg;
 
   if (!latestVersion) {
     return null;
@@ -99,10 +166,17 @@ function formatPackageReport(pkg: PackageWithSummary, showFullChangelog: boolean
     } else {
       output.push(`   ${chalk.gray('No changelog available')}`);
     }
+  } else if (changes) {
+    output.push(`\n${formatChangeItems(changes)}`);
   } else if (summary) {
     output.push(`\n${formatSummary(summary)}`);
   } else {
     output.push(`   ${chalk.gray('No summary available')}`);
+  }
+
+  const notices = formatCoverageNotices(pkg.coverage);
+  if (!error && notices.length > 0) {
+    output.push('\n' + notices.map(notice => `   ${notice}`).join('\n'));
   }
 
   // Changelog link
