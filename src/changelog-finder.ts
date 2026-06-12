@@ -141,13 +141,46 @@ async function fetchChangelogFile(owner: string, repo: string, githubToken: stri
 }
 
 /**
- * Filters releases/changelog entries between currentVersion and latestVersion
+ * Parses a release tag to extract package name and version.
+ * Handles formats like:
+ * - "4.0.0" -> { packageName: null, version: "4.0.0" }
+ * - "v4.0.0" -> { packageName: null, version: "4.0.0" }
+ * - "foo@4.0.0" -> { packageName: "foo", version: "4.0.0" }
+ * - "@scope/foo@4.0.0" -> { packageName: "@scope/foo", version: "4.0.0" }
  */
-function filterChangelogRange(
+export function parseReleaseTag(tagName: string): { packageName: string | null; version: string } {
+  // Match scoped packages like @scope/foo@1.0.0
+  const scopedMatch = tagName.match(/^(@[^@/]+\/[^@]+)@(.+)$/);
+  if (scopedMatch) {
+    return { packageName: scopedMatch[1], version: scopedMatch[2].replace(/^v/, '') };
+  }
+
+  // Match unscoped packages like foo@1.0.0
+  const unscopedMatch = tagName.match(/^([^@]+)@(.+)$/);
+  if (unscopedMatch) {
+    return { packageName: unscopedMatch[1], version: unscopedMatch[2].replace(/^v/, '') };
+  }
+
+  // Just a version number (with optional v prefix)
+  return { packageName: null, version: tagName.replace(/^v/, '') };
+}
+
+/**
+ * Filters releases/changelog entries between currentVersion and latestVersion.
+ * For releases (isReleases=true), also filters by packageName to support monorepo releases.
+ * 
+ * Monorepo handling:
+ * - If a release tag includes a package name (e.g., "foo@4.0.0"), it will only be included
+ *   if the package name matches the dependency we're looking for.
+ * - If a release tag is just a version (e.g., "4.0.0" or "v4.0.0"), it's included based
+ *   on version matching only (tentative matching for non-monorepo or root package releases).
+ */
+export function filterChangelogRange(
   content: GitHubRelease[] | string,
   currentVersion: string,
   latestVersion: string,
-  isReleases = false
+  isReleases = false,
+  packageName: string | null = null
 ): GitHubRelease[] | string | null {
   if (!content) return null;
 
@@ -163,9 +196,22 @@ function filterChangelogRange(
     if (isReleases && Array.isArray(content)) {
       // Filter releases array
       return content.filter(release => {
-        const releaseVersion = parse(release.tag_name?.replace(/^v/, ''));
+        const parsed = parseReleaseTag(release.tag_name || '');
+        const releaseVersion = parse(parsed.version);
         if (!releaseVersion) return false;
-        return releaseVersion.compare(current) > 0 && releaseVersion.compare(latest) <= 0;
+
+        // Check version range first
+        const inVersionRange = releaseVersion.compare(current) > 0 && releaseVersion.compare(latest) <= 0;
+        if (!inVersionRange) return false;
+
+        // If the release has a package name, check if it matches our target package
+        if (parsed.packageName !== null) {
+          // Release is scoped to a specific package - only include if it matches
+          return packageName !== null && parsed.packageName === packageName;
+        }
+
+        // Release has no package name prefix - include it (tentative matching)
+        return true;
       });
     } else if (typeof content === 'string') {
       // For changelog files, we'll extract sections between versions
@@ -239,7 +285,7 @@ export async function findChangelog(
     const releases = await fetchGitHubReleases(owner, repo, githubToken);
     
     if (releases && releases.length > 0) {
-      const filteredReleases = filterChangelogRange(releases, currentVersion, latestVersion, true);
+      const filteredReleases = filterChangelogRange(releases, currentVersion, latestVersion, true, packageInfo.name);
       
       if (filteredReleases && Array.isArray(filteredReleases) && filteredReleases.length > 0) {
         // Combine release notes

@@ -1,17 +1,35 @@
 # dependency-news
 
-A CLI tool to discover and summarize dependency updates from your `package.json` file. Use entirely at your own risk.
+A CLI tool to discover and summarize dependency updates from your `package.json` file — or from explicit `name@version` arguments, with no `package.json` required. Use entirely at your own risk.
 
 ## Features
 
-- 🔍 Discovers dependencies from `package.json`
+- 🔍 Discovers dependencies from `package.json`, or accepts them as arguments
 - 📡 Resolves latest versions from npm registry
 - 📝 Finds changelogs from GitHub releases or CHANGELOG.md files
 - 🤖 Summarizes changes using OpenAI's LLM
 
 ## Installation and usage
 
-Just run `npx dependency-news`.
+Run `npx dependency-news` from a project containing a `package.json` to summarize updates for every dependency.
+
+### Checking specific dependencies
+
+Pass one or more dependency names as positional arguments to limit the run to those packages:
+
+```bash
+npx dependency-news wrangler vitest
+```
+
+### Checking dependencies without a `package.json`
+
+If you specify an explicit version for *every* argument with `name@version`, the tool skips reading `package.json` entirely:
+
+```bash
+npx dependency-news wrangler@4.42 @scope/pkg@1.2.3
+```
+
+Partial versions are accepted and normalized (`4.42` → `4.42.0`, `4` → `4.0.0`). If you mix bare names with `name@version`, bare names are still looked up in `package.json`.
 
 ## Configuration
 
@@ -22,12 +40,14 @@ Just run `npx dependency-news`.
 You can provide your OpenAI API key in one of two ways:
 
 1. **Environment variable** (recommended):
+
    ```bash
    export DEP_NEWS_OPENAI_KEY=your-api-key-here
    ```
 
 2. **Config file**:
    Create a `.dependency-news.json` file. Don't check it in to your repo! (Will change this to live in e.g. `~/.config` soon...)
+
    ```json
    {
      "openai": {
@@ -43,11 +63,13 @@ A GitHub token is essential for packages with more than a few dependencies.
 You can provide your GitHub token in one of two ways:
 
 1. **Environment variable** (recommended):
+
    ```bash
    export DEP_NEWS_GITHUB_TOKEN=your-github-token-here
    ```
 
 2. **Config file**:
+
    ```json
    {
      "github": {
