@@ -9,6 +9,7 @@ import { findChangelogs } from '../src/changelog-finder.js';
 import { summarizeChangelogs, getSemverType, getTokenUsage } from '../src/llm-summarizer.js';
 import { formatReport } from '../src/output-formatter.js';
 import { loadConfig, getApiKey, getGitHubToken, getModel, DEFAULT_MODEL } from '../src/config.js';
+import { parseDependencyArg } from '../src/dependency-arg.js';
 
 /**
  * Prompts the user for confirmation
@@ -26,42 +27,6 @@ function promptUser(question: string): Promise<boolean> {
       resolve(normalized === 'y' || normalized === 'yes');
     });
   });
-}
-
-/**
- * Parses a dependency argument that may include a version (e.g., "wrangler@4.42" or "@scope/pkg@1.0.0")
- * Returns { name, version } where version is undefined if not specified
- */
-function parseDependencyArg(arg: string): { name: string; version?: string } {
-  // Handle scoped packages: @scope/pkg@version
-  if (arg.startsWith('@')) {
-    const slashIndex = arg.indexOf('/');
-    if (slashIndex === -1) {
-      // Just "@something" without slash - treat as name only
-      return { name: arg };
-    }
-    // Find @ after the slash for version
-    const afterSlash = arg.slice(slashIndex + 1);
-    const atIndex = afterSlash.indexOf('@');
-    if (atIndex === -1) {
-      // No version specified: @scope/pkg
-      return { name: arg };
-    }
-    // Has version: @scope/pkg@version
-    const name = arg.slice(0, slashIndex + 1 + atIndex);
-    const version = afterSlash.slice(atIndex + 1);
-    return { name, version: version || undefined };
-  }
-  
-  // Non-scoped package: pkg@version
-  const atIndex = arg.indexOf('@');
-  if (atIndex === -1) {
-    return { name: arg };
-  }
-  return {
-    name: arg.slice(0, atIndex),
-    version: arg.slice(atIndex + 1) || undefined,
-  };
 }
 
 const program = new Command();
