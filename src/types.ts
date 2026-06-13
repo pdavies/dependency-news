@@ -88,6 +88,14 @@ export interface ChangeItem {
   importance: ChangeImportance;
   /** Version the change shipped in, when identifiable (no leading "v") */
   version: string | null;
+  /**
+   * For fix/security items: the version where the problem being fixed first
+   * appeared, when the changelog states it. Used to deterministically drop
+   * fixes for problems introduced within the upgrade range (the user was
+   * never exposed) — transcription the LLM does reliably, unlike the version
+   * interval reasoning it would otherwise need.
+   */
+  introduced: string | null;
 }
 
 /**

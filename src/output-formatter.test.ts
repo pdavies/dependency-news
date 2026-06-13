@@ -17,8 +17,8 @@ describe('formatReport with structured changes', () => {
     const report = formatReport([
       makePackage({
         changes: [
-          { description: 'Added a --json flag', category: 'feature', importance: 'medium', version: null },
-          { description: 'Removed the legacy API', category: 'breaking', importance: 'high', version: '2.0.0' },
+          { description: 'Added a --json flag', category: 'feature', importance: 'medium', version: null, introduced: null },
+          { description: 'Removed the legacy API', category: 'breaking', importance: 'high', version: '2.0.0', introduced: null },
         ],
       }),
     ]);
@@ -43,7 +43,7 @@ describe('formatReport with structured changes', () => {
   it('warns when extraction partially failed', () => {
     const report = formatReport([
       makePackage({
-        changes: [{ description: 'A change', category: 'feature', importance: 'medium', version: null }],
+        changes: [{ description: 'A change', category: 'feature', importance: 'medium', version: null, introduced: null }],
         coverage: { totalChunks: 8, failedChunks: 2, oldestVersionConsidered: '1.2.0', clampedByLookback: false },
       }),
     ]);
@@ -54,7 +54,7 @@ describe('formatReport with structured changes', () => {
   it('warns with the lookback boundary version when clamped by max-lookback', () => {
     const report = formatReport([
       makePackage({
-        changes: [{ description: 'A change', category: 'feature', importance: 'medium', version: null }],
+        changes: [{ description: 'A change', category: 'feature', importance: 'medium', version: null, introduced: null }],
         coverage: { totalChunks: 8, failedChunks: 0, oldestVersionConsidered: '4.74.0', clampedByLookback: true },
       }),
     ]);
@@ -66,7 +66,7 @@ describe('formatReport with structured changes', () => {
   it('shows no coverage warnings for a complete summary', () => {
     const report = formatReport([
       makePackage({
-        changes: [{ description: 'A change', category: 'feature', importance: 'medium', version: null }],
+        changes: [{ description: 'A change', category: 'feature', importance: 'medium', version: null, introduced: null }],
         coverage: { totalChunks: 2, failedChunks: 0, oldestVersionConsidered: '1.1.0', clampedByLookback: false },
       }),
     ]);

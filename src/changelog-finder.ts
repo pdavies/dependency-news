@@ -267,7 +267,7 @@ export function filterChangelogRange(
 
     if (isReleases && Array.isArray(content)) {
       // Filter releases array
-      return content.filter(release => {
+      const inRange = content.filter(release => {
         const parsed = parseReleaseTag(release.tag_name || '');
         const releaseVersion = parse(parsed.version);
         if (!releaseVersion) return false;
@@ -285,6 +285,20 @@ export function filterChangelogRange(
         // Release has no package name prefix - include it (tentative matching)
         return true;
       });
+
+      // For stable-to-stable upgrades, skip prerelease tags (e.g. v13.0.0-0):
+      // their notes get repeated in the final release, so including both
+      // duplicates content and misattributes changes to the prerelease.
+      // Fall back to the full set if only prereleases exist in the range.
+      const endpointsArePrerelease = current.prerelease.length > 0 || latest.prerelease.length > 0;
+      if (!endpointsArePrerelease) {
+        const stableOnly = inRange.filter(release => {
+          const parsed = parse(parseReleaseTag(release.tag_name || '').version);
+          return parsed !== null && parsed.prerelease.length === 0;
+        });
+        if (stableOnly.length > 0) return stableOnly;
+      }
+      return inRange;
     } else if (typeof content === 'string') {
       // For changelog files, we'll extract sections between versions
       // This is a simplified version - could be enhanced with better parsing

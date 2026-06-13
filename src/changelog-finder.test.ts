@@ -244,6 +244,30 @@ describe('filterChangelogRange', () => {
       });
     });
 
+    describe('prerelease filtering', () => {
+      it('skips prerelease tags for stable-to-stable upgrades', () => {
+        const releases = [
+          makeRelease('v13.0.0'),
+          makeRelease('v13.0.0-0'),
+          makeRelease('v12.1.0'),
+        ];
+        const result = filterChangelogRange(releases, '12.0.0', '13.0.0', true);
+        expect(result).toEqual([makeRelease('v13.0.0'), makeRelease('v12.1.0')]);
+      });
+
+      it('keeps prereleases when only prereleases exist in the range', () => {
+        const releases = [makeRelease('v13.0.0-1'), makeRelease('v13.0.0-0')];
+        const result = filterChangelogRange(releases, '12.0.0', '13.0.0-1', true);
+        expect(result).toEqual(releases);
+      });
+
+      it('keeps prereleases when an endpoint is a prerelease', () => {
+        const releases = [makeRelease('v13.0.0-1'), makeRelease('v12.1.0')];
+        const result = filterChangelogRange(releases, '12.0.0-beta.1', '13.0.0-1', true);
+        expect(result).toEqual(releases);
+      });
+    });
+
     it('handles releases with missing tag_name', () => {
       const releases = [
         makeRelease('v4.0.0'),

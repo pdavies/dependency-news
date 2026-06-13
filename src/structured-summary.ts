@@ -1,4 +1,5 @@
 import { compare, parse } from 'semver';
+import { extractMinVersion } from './version-utils.js';
 import type { ChangeCategory, ChangeImportance, ChangeItem } from './types.js';
 
 export const CHANGE_CATEGORIES = [
@@ -47,8 +48,9 @@ export const CHANGES_RESPONSE_SCHEMA = {
             category: { type: 'string', enum: [...CHANGE_CATEGORIES] },
             importance: { type: 'string', enum: [...IMPORTANCE_LEVELS] },
             version: { type: ['string', 'null'] },
+            introduced: { type: ['string', 'null'] },
           },
-          required: ['description', 'category', 'importance', 'version'],
+          required: ['description', 'category', 'importance', 'version', 'introduced'],
           additionalProperties: false,
         },
       },
@@ -96,11 +98,13 @@ export function coerceChangeItems(value: unknown): ChangeItem[] {
     if (!description) continue;
 
     const versionRaw = typeof record.version === 'string' ? record.version.trim() : '';
+    const introducedRaw = typeof record.introduced === 'string' ? record.introduced.trim() : '';
     items.push({
       description,
       category: normalizeEnum(record.category, CHANGE_CATEGORIES) ?? 'other',
       importance: normalizeEnum(record.importance, IMPORTANCE_LEVELS) ?? 'medium',
       version: versionRaw ? versionRaw.replace(/^v/i, '') : null,
+      introduced: introducedRaw ? introducedRaw.replace(/^v/i, '') : null,
     });
   }
   return items;
@@ -145,8 +149,36 @@ export function dedupeChangeItems(items: ChangeItem[]): ChangeItem[] {
       existing.importance = item.importance;
     }
     existing.version = earliestVersion(existing.version, item.version);
+    existing.introduced = existing.introduced ?? item.introduced;
   }
   return [...byKey.values()];
+}
+
+/**
+ * Deterministically drops fix/security items for problems that were
+ * introduced within the upgrade range: a vulnerability that only ever
+ * existed in 5.6.1 is invisible to a user upgrading 5.3.0 → 5.6.2. The LLM
+ * only transcribes the introduction version; the interval reasoning happens
+ * here because mini models apply it unreliably from prompt rules alone.
+ * Items without a parseable `introduced` version are always kept.
+ */
+export function dropIntraRangeFixes(
+  items: ChangeItem[],
+  currentVersion: string,
+  latestVersion: string
+): ChangeItem[] {
+  const current = parse(extractMinVersion(currentVersion));
+  const latest = parse(latestVersion);
+  if (!current || !latest) return items;
+
+  return items.filter(item => {
+    if (item.category !== 'fix' && item.category !== 'security') return true;
+    if (!item.introduced) return true;
+    const introduced = parse(item.introduced);
+    if (!introduced) return true;
+    const introducedWithinRange = introduced.compare(current) > 0 && introduced.compare(latest) <= 0;
+    return !introducedWithinRange;
+  });
 }
 
 /**

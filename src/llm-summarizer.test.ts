@@ -150,6 +150,74 @@ describe('summarizeChangelog', () => {
     expect(result.changes?.[0].category).toBe('breaking');
   });
 
+  it('deterministically drops fixes for problems introduced within the range', async () => {
+    // The chalk 5.3.0→5.6.2 case: the model reports the vulnerability fix and
+    // transcribes where it was introduced; the elision happens in code, not
+    // in the model's judgment
+    const { create } = makeFakeClient(() =>
+      fakeResponse({
+        changes: [
+          {
+            description: 'Fix a vulnerability in chalk 5.6.1',
+            category: 'security',
+            importance: 'high',
+            version: '5.6.2',
+            introduced: '5.6.1',
+          },
+          {
+            description: 'Added a new template literal API',
+            category: 'feature',
+            importance: 'medium',
+            version: '5.4.0',
+            introduced: null,
+          },
+        ],
+      })
+    );
+
+    const result = await summarizeChangelog(
+      makePackage({ name: 'chalk', currentVersion: '5.3.0', latestVersion: '5.6.2', changelog: '## v5.6.2\n- fixes' }),
+      'key',
+      'test-model',
+      { createCompletion: create }
+    );
+
+    expect(result.error).toBeUndefined();
+    expect(result.changes?.map(c => c.description)).toEqual(['Added a new template literal API']);
+  });
+
+  it('includes net-change rules in both extraction and reduce prompts', async () => {
+    // Small single-chunk changelogs skip the reduce stage, so extraction must
+    // carry the net-change rules itself (e.g. don't report a fix for a
+    // vulnerability introduced within the upgrade range)
+    const changelog = [
+      `## v3.0.0\n${'aaaa '.repeat(1200)}`,
+      '---',
+      `## v2.5.0\n${'bbbb '.repeat(1200)}`,
+    ].join('\n\n');
+
+    const { create, calls } = makeFakeClient(() => fakeResponse({ changes: [FEATURE_ITEM] }));
+
+    await summarizeChangelog(
+      makePackage({ currentVersion: '2.4.0', latestVersion: '3.0.0', changelog }),
+      'key',
+      'test-model',
+      { createCompletion: create }
+    );
+
+    const extractionCalls = calls.filter(c => !userPrompt(c).includes('[candidate-changes]'));
+    const reduceCalls = calls.filter(c => userPrompt(c).includes('[candidate-changes]'));
+    expect(extractionCalls.length).toBeGreaterThan(0);
+    expect(reduceCalls.length).toBeGreaterThan(0);
+
+    for (const call of [...extractionCalls, ...reduceCalls]) {
+      const prompt = userPrompt(call);
+      expect(prompt).toContain('Report only the NET change for a user moving from 2.4.0 to 3.0.0');
+      expect(prompt).toContain('introduced in a later version within this range');
+      expect(prompt).toContain('final state');
+    }
+  });
+
   it('only processes the newest chunks when maxLookback is set', async () => {
     const changelog = [
       `## v3.0.0\nnewest release notes ${'aaaa '.repeat(1200)}`,

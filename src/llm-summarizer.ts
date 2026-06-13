@@ -14,6 +14,7 @@ import {
   CHANGES_RESPONSE_SCHEMA,
   coerceChangeItems,
   dedupeChangeItems,
+  dropIntraRangeFixes,
   enforceItemBudget,
   renderChangeItemsText,
 } from './structured-summary.js';
@@ -167,7 +168,7 @@ const SYSTEM_PROMPT =
  * and plain-text fallback paths work without structured-output enforcement.
  */
 const ITEM_FORMAT_INSTRUCTIONS = `Respond with a JSON object of this exact form:
-{"changes": [{"description": "...", "category": "...", "importance": "...", "version": "..." or null}]}
+{"changes": [{"description": "...", "category": "...", "importance": "...", "version": "..." or null, "introduced": "..." or null}]}
 
 Field rules:
 - "description": one factual sentence (under 25 words) stating what changed for users of the package. Name the specific API, option, or behaviour affected. No marketing language, no "New feature:" prefixes.
@@ -184,9 +185,27 @@ Field rules:
   - "medium": affects common usage but requires no action
   - "low": edge cases and minor polish
 - "version": the version the change shipped in if identifiable from the headings, otherwise null.
+- "introduced": for "fix" and "security" items only — the version where the problem being fixed FIRST APPEARED, when the notes state it (e.g. "fixes a vulnerability in 5.6.1" or "fixes a regression introduced in 2.3.0" → "5.6.1" / "2.3.0"); otherwise null.
 
 Never include items about: documentation, typos, tests, CI, build or release tooling, code style, internal refactors, contributor lists, or dependency version bumps (unless the notes say the bump changes behaviour or fixes a vulnerability).
 If nothing qualifies, return {"changes": []}.`;
+
+/**
+ * Rules for reporting only the net effect of the upgrade. Included in BOTH
+ * the extraction and reduce prompts: small changelogs fit in one chunk and
+ * skip the reduce stage entirely, so extraction cannot rely on reduce to
+ * cancel intra-range churn. Note the fix-for-introduced-bug rule works from
+ * the fix item alone — changelogs never announce "vulnerability introduced",
+ * so there is no introduction item to pair the fix with; the only evidence
+ * is the version mentioned in the fix's own notes.
+ */
+function netChangeRules(currentVersion: string, latestVersion: string): string {
+  return `Report only the NET change for a user moving from ${currentVersion} to ${latestVersion}. A change that appears and is undone within this range is invisible to that user — omit it:
+- A fix for a bug or vulnerability that did not exist in ${currentVersion} because it was introduced in a later version within this range. Example: upgrading 5.3.0 to 5.6.2, where a vulnerability was introduced in 5.6.1 and fixed in 5.6.2 — the user was never exposed, so do not report it. If you cannot tell when the problem was introduced, keep the item.
+- A feature added and then removed or reverted within this range.
+- When the same requirement or behaviour changed more than once (e.g. the minimum Node version was raised twice), report ONE item describing only the final state.
+- When a feature evolved within this range (e.g. experimental, then stable), report only its final state.`;
+}
 
 function describeChunkRange(chunk: ChangelogChunk): string {
   if (chunk.versions.length === 0) return '';
@@ -212,7 +231,7 @@ Below is ${partLabel} for this upgrade. Extract every user-facing change as an i
 
 ${ITEM_FORMAT_INSTRUCTIONS}
 
-If this text shows a change being introduced and then reverted or undone again within it, omit that change entirely.
+${netChangeRules(currentVersion, latestVersion)}
 
 [changelog]
 ${chunk.text}
@@ -231,10 +250,12 @@ function createReducePrompt(
 The JSON below contains candidate changes extracted from the changelogs of the versions in between, in changelog order (newest first).${versionsOmitted ? ' Changelogs for the oldest versions in the range were omitted for length.' : ''}
 
 Produce the final summary of this upgrade as a "changes" array by applying these steps:
-1. Merge items describing the same change into one item, keeping the earliest version it shipped in.
-2. Remove items that do not affect the overall upgrade: bugs both introduced and fixed between these versions, features added and then removed, and experimental-to-stable transitions (keep one item describing the final state).
-3. Keep ALL remaining "breaking" and "security" items.
+1. Merge items that describe the same underlying change, even when worded differently — e.g. "is now ESM-only" and "migrated from CommonJS to ESM" are ONE change. Keep the earliest version it shipped in.
+2. Apply the net-change rules below, removing or collapsing items accordingly. Steps 1 and 2 apply to "breaking" and "security" items exactly like any other item: two breaking items about the same requirement (e.g. the minimum Node version, raised twice) become ONE item with the final value.
+3. After steps 1 and 2, never drop a surviving "breaking" or "security" item to save space.
 4. Of the rest, keep only the most important so the array has at most ${budget.targetItems} items in total. Prefer "high" importance, then "medium"; include "low" only if space remains.
+
+${netChangeRules(currentVersion, latestVersion)}
 
 ${ITEM_FORMAT_INSTRUCTIONS}
 
@@ -456,7 +477,9 @@ export async function summarizeChangelog(
       clampedByLookback: omittedChunkCount > 0,
     };
 
-    let items = dedupeChangeItems(extracted);
+    // Drop intra-range fixes before reduce (no wasted attention on doomed
+    // items) and again after (in case reduce re-synthesizes one)
+    let items = dropIntraRangeFixes(dedupeChangeItems(extracted), currentVersion, latestVersion);
 
     const needsReduce = items.length > 0 && (chunks.length > 1 || items.length > budget.targetItems);
     if (needsReduce) {
@@ -468,7 +491,11 @@ export async function summarizeChangelog(
         budget,
         omittedChunkCount > 0
       );
-      items = dedupeChangeItems(await requestChangeItems(ctx, reducePrompt, budget.maxOutputTokens));
+      items = dropIntraRangeFixes(
+        dedupeChangeItems(await requestChangeItems(ctx, reducePrompt, budget.maxOutputTokens)),
+        currentVersion,
+        latestVersion
+      );
     }
 
     items = enforceItemBudget(items, budget.targetItems);
