@@ -42,7 +42,7 @@ const program = new Command();
 program
   .name('dependency-news')
   .description('Discover and summarize dependency updates from package.json')
-  .version('0.2.0')
+  .version('0.3.0')
   .argument('[dependencies...]', 'Dependencies to check. Use name@version (e.g., "wrangler@4.42") to specify a base version, or just the name to use the version from package.json')
   .option('-p, --package-json <path>', 'Path to package.json', 'package.json')
   .option('--no-color', 'Disable colored output')
