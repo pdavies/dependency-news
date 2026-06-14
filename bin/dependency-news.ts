@@ -8,7 +8,7 @@ import { resolveLatestVersions } from '../src/version-resolver.js';
 import { findChangelogs } from '../src/changelog-finder.js';
 import { summarizeChangelogs, getSemverType, getTokenUsage } from '../src/llm-summarizer.js';
 import { formatReport } from '../src/output-formatter.js';
-import { loadConfig, getApiKey, getGitHubToken, getModel, DEFAULT_MODEL } from '../src/config.js';
+import { loadConfig, getApiKey, getGitHubToken, getModel, DEFAULT_MODEL, estimateCost } from '../src/config.js';
 import { parseDependencyArg } from '../src/dependency-arg.js';
 
 /**
@@ -180,9 +180,14 @@ program
         const tokenUsage = getTokenUsage();
         if (tokenUsage.totalTokens > 0) {
           console.log(chalk.gray('\n📊 Token Usage:'));
-          console.log(chalk.gray(`   Prompt tokens: ${tokenUsage.promptTokens.toLocaleString()}`));
-          console.log(chalk.gray(`   Completion tokens: ${tokenUsage.completionTokens.toLocaleString()}`));
-          console.log(chalk.gray(`   Total tokens: ${chalk.bold(tokenUsage.totalTokens.toLocaleString())}\n`));
+          console.log(chalk.gray(`   ${chalk.bold(tokenUsage.totalTokens.toLocaleString())} (${tokenUsage.promptTokens.toLocaleString()} in, ${tokenUsage.completionTokens.toLocaleString()} out)`));
+
+          const cost = estimateCost(model, tokenUsage.promptTokens, tokenUsage.completionTokens);
+          if (cost !== null) {
+            console.log(chalk.gray(`   Estimated cost: ${chalk.bold(`$${cost.toFixed(4)}`)} (${model})\n`));
+          } else {
+            console.log('');
+          }
         }
       } else {
         // Output without summaries (show full changelogs)
