@@ -440,10 +440,20 @@ export async function findChangelog(
  */
 export async function findChangelogs(
   packages: PackageWithVersion[],
-  githubToken: string | null = null
+  githubToken: string | null = null,
+  onProgress?: (name: string) => void
 ): Promise<PackageWithChangelog[]> {
   const results = await Promise.allSettled(
-    packages.map(pkg => findChangelog(pkg, githubToken))
+    packages.map(pkg => {
+      const promise = findChangelog(pkg, githubToken);
+      if (onProgress) {
+        // Fire on settle (success or failure) so the counter always advances.
+        // The original promise is still in `results`, so this extra handler
+        // never causes an unhandled rejection.
+        promise.then(() => onProgress(pkg.name), () => onProgress(pkg.name));
+      }
+      return promise;
+    })
   );
 
   // Check if any failures are rate limit errors - if so, throw immediately

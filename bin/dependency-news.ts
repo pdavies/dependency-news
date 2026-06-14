@@ -10,6 +10,7 @@ import { summarizeChangelogs, getSemverType, getTokenUsage } from '../src/llm-su
 import { formatReport } from '../src/output-formatter.js';
 import { loadConfig, getApiKey, getGitHubToken, getModel, DEFAULT_MODEL, estimateCost } from '../src/config.js';
 import { parseDependencyArg } from '../src/dependency-arg.js';
+import { createProgressReporter } from '../src/progress.js';
 
 /**
  * Prompts the user for confirmation
@@ -165,15 +166,22 @@ program
         console.log(chalk.cyan('📄 Showing complete changelogs (--all)...\n'));
       }
 
-      console.log('📝 Finding changelogs...');
-      const packagesWithChangelogs = await findChangelogs(packagesWithVersions, githubToken);
+      const changelogProgress = createProgressReporter('📝 Finding changelogs', packagesWithVersions.length);
+      const packagesWithChangelogs = await findChangelogs(
+        packagesWithVersions,
+        githubToken,
+        name => changelogProgress.complete(name)
+      );
+      changelogProgress.stop();
 
       if (apiKey && !options.all) {
-        console.log(`🤖 Summarizing changes (with ${model})...`);
+        const summaryProgress = createProgressReporter(`🤖 Summarizing changes (with ${model})`, packagesWithChangelogs.length);
         const packagesWithSummaries = await summarizeChangelogs(packagesWithChangelogs, apiKey, model, {
           maxLookback: options.maxLookback,
+          onProgress: name => summaryProgress.complete(name),
         });
-        
+        summaryProgress.stop();
+
         console.log(formatReport(packagesWithSummaries, false));
         
         // Display token usage from global tracker

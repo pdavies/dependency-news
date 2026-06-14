@@ -128,6 +128,11 @@ export interface SummarizerOptions {
    * chunks are summarized and the oldest are dropped.
    */
   maxLookback?: number;
+  /**
+   * Called with a package's name once its summarization settles (success or
+   * failure). Used to drive live progress display; never affects results.
+   */
+  onProgress?: (name: string) => void;
 }
 
 /**
@@ -539,14 +544,20 @@ export async function summarizeChangelogs(
   const compat: CompatState = { formatIndex: 0, dropTemperature: false };
 
   const results = await Promise.allSettled(
-    packages.map(pkg =>
-      summarizeChangelog(pkg, apiKey, model, {
+    packages.map(pkg => {
+      const promise = summarizeChangelog(pkg, apiKey, model, {
         createCompletion,
         limiter,
         compat,
         maxLookback: options.maxLookback,
-      })
-    )
+      });
+      if (options.onProgress) {
+        // Fire on settle so the counter advances even for packages that throw;
+        // the original promise is still awaited in `results`.
+        promise.then(() => options.onProgress!(pkg.name), () => options.onProgress!(pkg.name));
+      }
+      return promise;
+    })
   );
 
   return results.map((result, index) => {
