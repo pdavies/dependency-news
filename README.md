@@ -1,6 +1,6 @@
 # dependency-news
 
-A CLI tool to discover and summarize dependency updates from your `package.json` file — or from explicit `name@version` arguments, with no `package.json` required. Use entirely at your own risk.
+A CLI tool to discover and summarize dependency updates from your `package.json` file — or for arbitrary dependencies, no `package.json` required. Use at your own risk.
 
 ## Features
 
@@ -29,24 +29,13 @@ If you specify an explicit version for *every* argument with `name@version`, the
 npx dependency-news wrangler@4.42 @scope/pkg@1.2.3
 ```
 
-Partial versions are accepted and normalized (`4.42` → `4.42.0`, `4` → `4.0.0`). If you mix bare names with `name@version`, bare names are still looked up in `package.json`.
+### Controlling LLM cost
 
-### Controlling LLM cost for big upgrades
-
-When a dependency is many versions behind, its combined changelog can be very large. `--max-lookback <n>` caps how much of it is processed: changelog data is summarized in chunks of roughly 8,000 characters, newest first, and anything beyond `n` chunks (default 8) is skipped. Older entries are the first to be dropped, since the oldest changes in a long range are the most likely to have been superseded by later releases.
-
-```bash
-npx dependency-news --max-lookback 4   # cheaper, less history
-npx dependency-news --max-lookback 20  # more complete coverage of large upgrades
-```
-
-When the cap kicks in, the report says how far back it looked (e.g. "Only looked as far back as v4.74.0"). The report also warns if parts of a changelog failed to summarize, so a partial result is never presented as a complete one.
+For huge changelogs, `--max-lookback <n>` caps how much of it is processed: changelog data is summarized in chunks of roughly 8,000 characters, newest first, and anything beyond `n` chunks (default 8) is skipped.
 
 ## Configuration
 
-### API Keys
-
-#### OpenAI API Key
+### OpenAI API Key
 
 You can provide your OpenAI API key in one of two ways:
 
@@ -67,9 +56,9 @@ You can provide your OpenAI API key in one of two ways:
    }
    ```
 
-#### GitHub Token
+### GitHub Token
 
-A GitHub token is essential for packages with more than a few dependencies.
+A GitHub token is essential for packages with more than a few dependencies. It doesn't need any scopes unless you have private dependencies. Create a token at <https://github.com/settings/personal-access-tokens>.
 
 You can provide your GitHub token in one of two ways:
 
@@ -88,7 +77,3 @@ You can provide your GitHub token in one of two ways:
      }
    }
    ```
-
-**Creating a GitHub token:**
-
-Go to https://github.com/settings/personal-access-tokens. Your token doesn't need any scopes unless you have private dependencies.
