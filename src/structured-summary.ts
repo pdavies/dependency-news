@@ -1,4 +1,4 @@
-import { compare, parse } from 'semver';
+import { parse } from 'semver';
 import { extractMinVersion } from './version-utils.js';
 import type { ChangeCategory, ChangeImportance, ChangeItem } from './types.js';
 
@@ -30,10 +30,18 @@ const IMPORTANCE_RANK: Record<ChangeImportance, number> = {
   low: 2,
 };
 
+/** Shape of an OpenAI structured-outputs json_schema definition */
+export interface ResponseSchema {
+  name: string;
+  strict: boolean;
+  schema: Record<string, unknown>;
+}
+
 /**
- * Strict JSON schema for OpenAI structured outputs (response_format json_schema)
+ * Strict JSON schema for the extraction stage (response_format json_schema).
+ * Field semantics live in the `description`s, not in the prompt.
  */
-export const CHANGES_RESPONSE_SCHEMA = {
+export const CHANGES_RESPONSE_SCHEMA: ResponseSchema = {
   name: 'changelog_summary',
   strict: true,
   schema: {
@@ -41,14 +49,38 @@ export const CHANGES_RESPONSE_SCHEMA = {
     properties: {
       changes: {
         type: 'array',
+        description:
+          'Every user-facing change in this changelog, one entry per change. Ignore anything that does not affect behaviour of the package: documentation, examples, typos, tests, CI, build or release tooling, code style, internal refactors, contributor lists. Ignore dependency bumps unless the notes say a bump changes behaviour or fixes a vulnerability.',
         items: {
           type: 'object',
           properties: {
-            description: { type: 'string' },
-            category: { type: 'string', enum: [...CHANGE_CATEGORIES] },
-            importance: { type: 'string', enum: [...IMPORTANCE_LEVELS] },
-            version: { type: ['string', 'null'] },
-            introduced: { type: ['string', 'null'] },
+            description: {
+              type: 'string',
+              description:
+                'One factual sentence under 25 words naming the specific API, option, or behaviour that changed for users of the package. No marketing language or "New feature:" prefixes.',
+            },
+            category: {
+              type: 'string',
+              enum: [...CHANGE_CATEGORIES],
+              description:
+                'Exactly one of: breaking (existing code or config may need to change as a result of this update); security (fixes or mitigates a vulnerability); deprecation; feature (a new capability or option); fix (corrects unintended behaviour); performance (faster or smaller with no behaviour change); other (user-facing but none of the above).',
+            },
+            importance: {
+              type: 'string',
+              enum: [...IMPORTANCE_LEVELS],
+              description:
+                'Exactly one of: high (most users must act or will clearly notice); medium (affects common usage but needs no action); low (edge cases and minor polish).',
+            },
+            version: {
+              type: ['string', 'null'],
+              description:
+                'The version this change shipped in if identifiable from the changelog headings, otherwise null.',
+            },
+            introduced: {
+              type: ['string', 'null'],
+              description:
+                'For "fix" and "security" items only: the version where the problem being fixed first appeared, when the notes state it (e.g. "fixes bug introduced in 2.3.0" → "2.3.0"). Otherwise null.',
+            },
           },
           required: ['description', 'category', 'importance', 'version', 'introduced'],
           additionalProperties: false,
@@ -56,6 +88,50 @@ export const CHANGES_RESPONSE_SCHEMA = {
       },
     },
     required: ['changes'],
+    additionalProperties: false,
+  },
+};
+
+/**
+ * Strict JSON schema for the reduce stage. The model returns only candidate
+ * ids — never rewritten item text — so merging and selection stay in code.
+ */
+export const CHANGES_REDUCTION_SCHEMA: ResponseSchema = {
+  name: 'changelog_reduction',
+  strict: true,
+  schema: {
+    type: 'object',
+    properties: {
+      merges: {
+        type: 'array',
+        description:
+          'Groups of candidate ids that describe the same underlying change: paraphrases of one change, or one requirement or feature that evolved across versions.',
+        items: {
+          type: 'object',
+          properties: {
+            ids: {
+              type: 'array',
+              items: { type: 'integer' },
+              description: 'The candidate ids to merge into a single change.',
+            },
+            keep: {
+              type: 'integer',
+              description:
+                'The id within "ids" whose wording and version best represent the result — the final state for something that evolved, otherwise the clearest.',
+            },
+          },
+          required: ['ids', 'keep'],
+          additionalProperties: false,
+        },
+      },
+      drop: {
+        type: 'array',
+        items: { type: 'integer' },
+        description:
+          'Candidate ids whose change is undone within the upgrade range (added then reverted) and so is invisible to the user.',
+      },
+    },
+    required: ['merges', 'drop'],
     additionalProperties: false,
   },
 };
@@ -110,50 +186,6 @@ export function coerceChangeItems(value: unknown): ChangeItem[] {
   return items;
 }
 
-function dedupeKey(description: string): string {
-  return description
-    .toLowerCase()
-    .replace(/[^a-z0-9 ]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function earliestVersion(a: string | null, b: string | null): string | null {
-  if (!a) return b;
-  if (!b) return a;
-  const parsedA = parse(a);
-  const parsedB = parse(b);
-  if (parsedA && parsedB) {
-    return compare(parsedA, parsedB) <= 0 ? a : b;
-  }
-  return a;
-}
-
-/**
- * Merges items with effectively identical descriptions, keeping the most
- * severe category/importance and the earliest version a change shipped in.
- */
-export function dedupeChangeItems(items: ChangeItem[]): ChangeItem[] {
-  const byKey = new Map<string, ChangeItem>();
-  for (const item of items) {
-    const key = dedupeKey(item.description);
-    const existing = byKey.get(key);
-    if (!existing) {
-      byKey.set(key, { ...item });
-      continue;
-    }
-    if (CATEGORY_RANK[item.category] < CATEGORY_RANK[existing.category]) {
-      existing.category = item.category;
-    }
-    if (IMPORTANCE_RANK[item.importance] < IMPORTANCE_RANK[existing.importance]) {
-      existing.importance = item.importance;
-    }
-    existing.version = earliestVersion(existing.version, item.version);
-    existing.introduced = existing.introduced ?? item.introduced;
-  }
-  return [...byKey.values()];
-}
-
 /**
  * Deterministically drops fix/security items for problems that were
  * introduced within the upgrade range: a vulnerability that only ever
@@ -179,6 +211,98 @@ export function dropIntraRangeFixes(
     const introducedWithinRange = introduced.compare(current) > 0 && introduced.compare(latest) <= 0;
     return !introducedWithinRange;
   });
+}
+
+export interface ReductionMerge {
+  /** Candidate ids that describe the same underlying change */
+  ids: number[];
+  /** The id within `ids` whose text/version represents the merged result */
+  keep: number;
+}
+
+/**
+ * The reduce stage's output: which candidate ids to merge and which to drop.
+ * Ids absent from both lists pass through unchanged.
+ */
+export interface ReductionPlan {
+  merges: ReductionMerge[];
+  drop: number[];
+}
+
+function toIntegerList(value: unknown): number[] {
+  if (!Array.isArray(value)) return [];
+  const result: number[] = [];
+  for (const entry of value) {
+    const n = typeof entry === 'number' ? entry : typeof entry === 'string' ? Number(entry) : NaN;
+    if (Number.isInteger(n)) result.push(n);
+  }
+  return result;
+}
+
+/**
+ * Leniently coerces an LLM reduce response into a ReductionPlan. Malformed
+ * merge groups are dropped; a `keep` outside its group falls back to the
+ * group's first id. A non-conforming response degrades to "keep everything".
+ */
+export function coerceReductionPlan(value: unknown): ReductionPlan {
+  const record = asRecord(value);
+  const merges: ReductionMerge[] = [];
+  if (record && Array.isArray(record.merges)) {
+    for (const entry of record.merges) {
+      const group = asRecord(entry);
+      if (!group) continue;
+      const ids = toIntegerList(group.ids);
+      if (ids.length === 0) continue;
+      const keepRaw = typeof group.keep === 'number' ? group.keep : Number(group.keep);
+      const keep = Number.isInteger(keepRaw) && ids.includes(keepRaw) ? keepRaw : ids[0];
+      merges.push({ ids, keep });
+    }
+  }
+  return { merges, drop: toIntegerList(record?.drop) };
+}
+
+function moreSevere<T extends string>(a: T, b: T, rank: Record<T, number>): T {
+  return rank[a] <= rank[b] ? a : b;
+}
+
+/**
+ * Applies a reduce-stage plan to the extracted items, indexed by position
+ * (id === array index). A merge group collapses to its `keep` item's wording,
+ * version, and `introduced`, but escalated to the most severe category and
+ * importance in the group so a merge can never hide a breaking/security change
+ * behind a milder one. Dropped ids and ids merged away are removed; the rest
+ * pass through. Selecting/trimming for length stays in `enforceItemBudget`.
+ */
+export function applyReductionPlan(items: ChangeItem[], plan: ReductionPlan): ChangeItem[] {
+  const inRange = (id: number) => id >= 0 && id < items.length;
+  const dropped = new Set(plan.drop.filter(inRange));
+  const consumed = new Set<number>();
+  const result: ChangeItem[] = [];
+
+  for (const merge of plan.merges) {
+    const ids = merge.ids.filter(id => inRange(id) && !dropped.has(id) && !consumed.has(id));
+    if (ids.length === 0) continue;
+    ids.forEach(id => consumed.add(id));
+
+    const keepId = ids.includes(merge.keep) ? merge.keep : ids[0];
+    const kept = items[keepId];
+    let category = kept.category;
+    let importance = kept.importance;
+    let version = kept.version;
+    let introduced = kept.introduced;
+    for (const id of ids) {
+      category = moreSevere(category, items[id].category, CATEGORY_RANK);
+      importance = moreSevere(importance, items[id].importance, IMPORTANCE_RANK);
+      version = version ?? items[id].version;
+      introduced = introduced ?? items[id].introduced;
+    }
+    result.push({ description: kept.description, category, importance, version, introduced });
+  }
+
+  items.forEach((item, id) => {
+    if (!dropped.has(id) && !consumed.has(id)) result.push(item);
+  });
+  return result;
 }
 
 /**

@@ -9,17 +9,22 @@ import { DEFAULT_MODEL } from './config.js';
 import { cleanChangelog, splitIntoSections, chunkSections } from './changelog-preprocessor.js';
 import type { ChangelogChunk } from './changelog-preprocessor.js';
 import { computeSummaryBudget } from './summary-budget.js';
-import type { SummaryBudget } from './summary-budget.js';
 import {
   CHANGES_RESPONSE_SCHEMA,
+  CHANGES_REDUCTION_SCHEMA,
+  applyReductionPlan,
   coerceChangeItems,
-  dedupeChangeItems,
+  coerceReductionPlan,
   dropIntraRangeFixes,
   enforceItemBudget,
   renderChangeItemsText,
 } from './structured-summary.js';
+import type { ResponseSchema } from './structured-summary.js';
 import { createLimiter } from './concurrency.js';
 import type { Limiter } from './concurrency.js';
+import type { DebugLogger } from './debug-logger.js';
+import { createLlmDebugLogger } from './llm-debug.js';
+import type { LlmDebugLogger } from './llm-debug.js';
 import type {
   ChangeItem,
   PackageWithChangelog,
@@ -133,23 +138,28 @@ export interface SummarizerOptions {
    * failure). Used to drive live progress display; never affects results.
    */
   onProgress?: (name: string) => void;
+  /**
+   * Optional general diagnostic sink. When set, the summarizer records every
+   * LLM prompt, raw response, and error (including the per-chunk extraction
+   * failures behind a partial summary) on the logger's `'llm'` channel. Never
+   * affects results.
+   */
+  debug?: DebugLogger;
 }
 
 /**
- * API-compat fallbacks discovered at runtime, shared across calls in one run
- * so the first package to hit an unsupported parameter teaches the rest.
+ * Tracks the one model quirk we tolerate at runtime: some reasoning models
+ * reject `temperature: 0`. Set on first rejection and shared across the run so
+ * the rest of the packages skip the parameter.
  *
- * IMPORTANT: this state may only be used to build requests, never to decide
- * whether to retry. Calls run concurrently, so when a fallback is first
- * discovered, many in-flight requests built before the discovery all receive
- * the same rejection — and each of them must retry. Gating retries on "is the
- * flag already set?" means only the first failure retries and every other
- * concurrent call throws (this once failed five of six packages in a run).
- * Retry decisions are made from what each attempt actually sent.
+ * IMPORTANT: this flag may only be used to build requests, never to decide
+ * whether to retry. Calls run concurrently, so the requests built before the
+ * first rejection comes back all get rejected too, and each must retry. Gating
+ * the retry on "is the flag already set?" means only the first failure retries
+ * and every other concurrent call throws (this once failed five of six
+ * packages in a run); the retry is decided from what each attempt actually sent.
  */
 interface CompatState {
-  /** Index into RESPONSE_FORMATS; bumps when the API rejects a format */
-  formatIndex: number;
   dropTemperature: boolean;
 }
 
@@ -158,182 +168,121 @@ interface LlmContext {
   model: string;
   compat: CompatState;
   run: Limiter;
+  debug?: LlmDebugLogger;
 }
-
-const RESPONSE_FORMATS = ['json_schema', 'json_object', 'none'] as const;
 
 const EXTRACTION_MAX_TOKENS = 1500;
 const DEFAULT_CONCURRENCY = 4;
 
-const SYSTEM_PROMPT =
-  'You convert software changelogs into structured JSON data. Respond with a single JSON object and nothing else.';
-
 /**
- * Shared schema description. Always included in prompts so the json_object
- * and plain-text fallback paths work without structured-output enforcement.
+ * Extraction prompt: pure extraction of every user-facing change. The shape of
+ * each item and the exclusion rules live in the schema (CHANGES_RESPONSE_SCHEMA)
+ * — net-change reasoning belongs to the reduce stage, not here.
  */
-const ITEM_FORMAT_INSTRUCTIONS = `Respond with a JSON object of this exact form:
-{"changes": [{"description": "...", "category": "...", "importance": "...", "version": "..." or null, "introduced": "..." or null}]}
-
-Field rules:
-- "description": one factual sentence (under 25 words) stating what changed for users of the package. Name the specific API, option, or behaviour affected. No marketing language, no "New feature:" prefixes.
-- "category": exactly one of:
-  - "breaking": existing code or config may stop working or behave differently without user action
-  - "security": fixes or mitigates a vulnerability
-  - "deprecation": still works but is now discouraged or scheduled for removal
-  - "feature": new capability or option
-  - "fix": corrects unintended behaviour
-  - "performance": faster or smaller with no behaviour change
-  - "other": user-facing but none of the above
-- "importance": exactly one of:
-  - "high": most users must act or will clearly notice (breaking changes, security fixes, changed defaults, headline features)
-  - "medium": affects common usage but requires no action
-  - "low": edge cases and minor polish
-- "version": the version the change shipped in if identifiable from the headings, otherwise null.
-- "introduced": for "fix" and "security" items only — the version where the problem being fixed FIRST APPEARED, when the notes state it (e.g. "fixes a vulnerability in 5.6.1" or "fixes a regression introduced in 2.3.0" → "5.6.1" / "2.3.0"); otherwise null.
-
-Never include items about: documentation, typos, tests, CI, build or release tooling, code style, internal refactors, contributor lists, or dependency version bumps (unless the notes say the bump changes behaviour or fixes a vulnerability).
-If nothing qualifies, return {"changes": []}.`;
-
-/**
- * Rules for reporting only the net effect of the upgrade. Included in BOTH
- * the extraction and reduce prompts: small changelogs fit in one chunk and
- * skip the reduce stage entirely, so extraction cannot rely on reduce to
- * cancel intra-range churn. Note the fix-for-introduced-bug rule works from
- * the fix item alone — changelogs never announce "vulnerability introduced",
- * so there is no introduction item to pair the fix with; the only evidence
- * is the version mentioned in the fix's own notes.
- */
-function netChangeRules(currentVersion: string, latestVersion: string): string {
-  return `Report only the NET change for a user moving from ${currentVersion} to ${latestVersion}. A change that appears and is undone within this range is invisible to that user — omit it:
-- A fix for a bug or vulnerability that did not exist in ${currentVersion} because it was introduced in a later version within this range. Example: upgrading 5.3.0 to 5.6.2, where a vulnerability was introduced in 5.6.1 and fixed in 5.6.2 — the user was never exposed, so do not report it. If you cannot tell when the problem was introduced, keep the item.
-- A feature added and then removed or reverted within this range.
-- When the same requirement or behaviour changed more than once (e.g. the minimum Node version was raised twice), report ONE item describing only the final state.
-- When a feature evolved within this range (e.g. experimental, then stable), report only its final state.`;
-}
-
-function describeChunkRange(chunk: ChangelogChunk): string {
-  if (chunk.versions.length === 0) return '';
-  if (chunk.versions.length === 1) return ` (version ${chunk.versions[0]})`;
-  return ` (versions ${chunk.versions[0]} to ${chunk.versions[chunk.versions.length - 1]})`;
-}
-
 function createExtractionPrompt(
   packageName: string,
   currentVersion: string,
   latestVersion: string,
   chunk: ChangelogChunk,
-  chunkIndex: number,
   chunkCount: number
 ): string {
-  const partLabel =
-    chunkCount > 1
-      ? `part ${chunkIndex + 1} of ${chunkCount} of the changelog${describeChunkRange(chunk)}`
-      : 'the changelog';
-
   return `The npm package "${packageName}" is being upgraded from ${currentVersion} to ${latestVersion}.
-Below is ${partLabel} for this upgrade. Extract every user-facing change as an item in the "changes" array.
-
-${ITEM_FORMAT_INSTRUCTIONS}
-
-${netChangeRules(currentVersion, latestVersion)}
+Below is ${chunkCount > 1 ? 'a part of ' : ''}the changelog for this upgrade. List every change that affects package behaviour (e.g. features and fixes) while omitting internal changes".
 
 [changelog]
 ${chunk.text}
 [/changelog]`;
 }
 
+/**
+ * Reduce prompt: the model only groups and prunes candidate ids — it never
+ * rewrites item text (the result shape is CHANGES_REDUCTION_SCHEMA). Net-change
+ * cancellation that needs interval reasoning (a fix for a problem introduced
+ * within the range) is handled deterministically in code, not asked of the
+ * model; selection/trimming for length is handled by enforceItemBudget.
+ */
 function createReducePrompt(
   packageName: string,
   currentVersion: string,
   latestVersion: string,
   items: ChangeItem[],
-  budget: SummaryBudget,
-  versionsOmitted: boolean
 ): string {
+  const candidates = items.map((item, id) => ({ id, ...item }));
   return `The npm package "${packageName}" is being upgraded from ${currentVersion} to ${latestVersion}.
-The JSON below contains candidate changes extracted from the changelogs of the versions in between, in changelog order (newest first).${versionsOmitted ? ' Changelogs for the oldest versions in the range were omitted for length.' : ''}
+Below are entries extracted from the changelogs in between, newest first, each with an "id".
 
-Produce the final summary of this upgrade as a "changes" array by applying these steps:
-1. Merge items that describe the same underlying change, even when worded differently — e.g. "is now ESM-only" and "migrated from CommonJS to ESM" are ONE change. Keep the earliest version it shipped in.
-2. Apply the net-change rules below, removing or collapsing items accordingly. Steps 1 and 2 apply to "breaking" and "security" items exactly like any other item: two breaking items about the same requirement (e.g. the minimum Node version, raised twice) become ONE item with the final value.
-3. After steps 1 and 2, never drop a surviving "breaking" or "security" item to save space.
-4. Of the rest, keep only the most important so the array has at most ${budget.targetItems} items in total. Prefer "high" importance, then "medium"; include "low" only if space remains.
-
-${netChangeRules(currentVersion, latestVersion)}
-
-${ITEM_FORMAT_INSTRUCTIONS}
+Report the net effect of moving from ${currentVersion} to ${latestVersion} by pruning entries:
+- Put ids that describe the SAME underlying change in one "merges" group: paraphrases of one change (e.g. "is now ESM-only" and "migrated from CommonJS to ESM"), or one requirement or feature that evolved across versions (e.g. experimental then stable, or a minimum raised more than once). Set "keep" to the id whose description best represents the overall change.
+- List ids under "drop" only when changes cancel out — e.g. a capability added and then reverted.
+- All other entries will be preserved
 
 [candidate-changes]
-${JSON.stringify({ changes: items }, null, 1)}
+${JSON.stringify(candidates.map((c) => ({ id: c.id, description: c.description, version: c.version })), null, 1)}
 [/candidate-changes]`;
 }
 
 /**
- * Extracts a JSON value from model output, tolerating code fences and prose
+ * Parses the model's reply as JSON, returning null if it isn't valid. With
+ * json_schema structured outputs the content is always a raw JSON object; the
+ * only way to land here with invalid JSON is a truncated (length-capped) reply,
+ * which the caller handles with one corrective retry.
  */
 function parseJsonContent(content: string): unknown {
-  let text = content.trim();
-  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenced) text = fenced[1].trim();
-
   try {
-    return JSON.parse(text);
+    return JSON.parse(content.trim());
   } catch {
-    // Fall through to brace extraction
+    return null;
   }
-
-  const start = text.indexOf('{');
-  const end = text.lastIndexOf('}');
-  if (start >= 0 && end > start) {
-    try {
-      return JSON.parse(text.slice(start, end + 1));
-    } catch {
-      // Unparseable
-    }
-  }
-  return null;
 }
 
-function buildParams(ctx: LlmContext, prompt: string, maxTokens: number): ChatCompletionCreateParamsNonStreaming {
+/**
+ * A single structured request. The schema both enforces and documents the
+ * output shape (its field `description`s are sent to the model), so the prompt
+ * never restates it.
+ */
+interface LlmRequest {
+  prompt: string;
+  systemPrompt: string;
+  schema: ResponseSchema;
+  maxTokens: number;
+  label: string;
+}
+
+function buildParams(ctx: LlmContext, req: LlmRequest): ChatCompletionCreateParamsNonStreaming {
   const params: ChatCompletionCreateParamsNonStreaming = {
     model: ctx.model,
     messages: [
-      { role: 'system', content: SYSTEM_PROMPT },
-      { role: 'user', content: prompt },
+      { role: 'system', content: req.systemPrompt },
+      { role: 'user', content: req.prompt },
     ],
-    max_completion_tokens: maxTokens,
+    max_completion_tokens: req.maxTokens,
+    response_format: { type: 'json_schema', json_schema: req.schema },
   };
   if (!ctx.compat.dropTemperature) params.temperature = 0;
-  const format = RESPONSE_FORMATS[ctx.compat.formatIndex];
-  if (format === 'json_schema') {
-    params.response_format = { type: 'json_schema', json_schema: CHANGES_RESPONSE_SCHEMA };
-  } else if (format === 'json_object') {
-    params.response_format = { type: 'json_object' };
-  }
   return params;
 }
 
 /**
- * Calls the model with the strictest response format the API has accepted so
- * far this run, downgrading (json_schema → json_object → none) and dropping
- * unsupported sampling params when the API rejects them.
+ * Calls the model with `json_schema` structured outputs, retrying once without
+ * `temperature` if the model rejects it.
  *
- * Retry decisions are based on what THIS attempt sent, never on the shared
- * compat flags (see CompatState). The loop is bounded: each retry advances
- * the shared state past what this attempt sent, so rebuilt params weaken
- * monotonically toward a bare request.
+ * The retry decision is based on what THIS attempt sent, never on the shared
+ * compat flag (see CompatState). The loop is bounded: a request is only retried
+ * after dropping a param it actually sent, so it can retry at most once.
  */
-async function callModel(ctx: LlmContext, prompt: string, maxTokens: number): Promise<ChatCompletion> {
+async function callModel(ctx: LlmContext, req: LlmRequest): Promise<ChatCompletion> {
+  let attempt = 0;
   while (true) {
     let sent: ChatCompletionCreateParamsNonStreaming | undefined;
     try {
       const response = await ctx.run(() => {
-        // Build inside the limiter slot so queued calls pick up compat
-        // fallbacks discovered while they waited
-        sent = buildParams(ctx, prompt, maxTokens);
+        // Build inside the limiter slot so queued calls pick up the
+        // dropTemperature fallback discovered while they waited
+        sent = buildParams(ctx, req);
+        ctx.debug?.request(req.label, ++attempt, sent);
         return ctx.create(sent);
       });
+      ctx.debug?.response(req.label, response);
       if (response.usage) {
         globalTokenTracker.recordUsage({
           promptTokens: response.usage.prompt_tokens || 0,
@@ -343,26 +292,13 @@ async function callModel(ctx: LlmContext, prompt: string, maxTokens: number): Pr
       }
       return response;
     } catch (error) {
+      ctx.debug?.error(req.label, error);
       const message = error instanceof Error ? error.message : String(error);
       if (!sent) throw error;
 
       if (sent.temperature !== undefined && /temperature/i.test(message)) {
         ctx.compat.dropTemperature = true;
-        continue;
-      }
-
-      const sentFormatIndex = RESPONSE_FORMATS.indexOf(
-        sent.response_format?.type === 'json_schema'
-          ? 'json_schema'
-          : sent.response_format?.type === 'json_object'
-            ? 'json_object'
-            : 'none'
-      );
-      if (
-        sentFormatIndex < RESPONSE_FORMATS.length - 1 &&
-        /response_format|json_schema|json_object|structured output/i.test(message)
-      ) {
-        ctx.compat.formatIndex = Math.max(ctx.compat.formatIndex, sentFormatIndex + 1);
+        ctx.debug?.event(req.label, 'API rejected temperature — retrying without it');
         continue;
       }
 
@@ -372,23 +308,31 @@ async function callModel(ctx: LlmContext, prompt: string, maxTokens: number): Pr
 }
 
 /**
- * Calls the model and parses the response into ChangeItem[], retrying once
- * with a corrective instruction if the response is not valid JSON
+ * Calls the model and parses its reply as JSON, retrying once with a corrective
+ * instruction if the first reply is unparseable. Returns the raw parsed value;
+ * callers coerce it into the shape they expect.
  */
-async function requestChangeItems(ctx: LlmContext, prompt: string, maxTokens: number): Promise<ChangeItem[]> {
-  let response = await callModel(ctx, prompt, maxTokens);
+async function requestJson(ctx: LlmContext, req: LlmRequest): Promise<unknown> {
+  let response = await callModel(ctx, req);
   let parsed = parseJsonContent(response.choices[0]?.message?.content ?? '');
 
   if (parsed === null) {
-    const retryPrompt = `${prompt}\n\nYour previous reply could not be parsed as JSON. Reply with ONLY a valid JSON object matching the format above.`;
-    response = await callModel(ctx, retryPrompt, maxTokens);
+    ctx.debug?.event(req.label, 'response was not valid JSON — retrying with a corrective instruction');
+    const retry: LlmRequest = {
+      ...req,
+      prompt: `${req.prompt}\n\nYour previous reply could not be parsed as JSON. Reply with ONLY a valid JSON object matching the requested schema.`,
+      label: `${req.label} (json retry)`,
+    };
+    response = await callModel(ctx, retry);
     parsed = parseJsonContent(response.choices[0]?.message?.content ?? '');
     if (parsed === null) {
-      throw new Error('Model did not return valid JSON');
+      const error = new Error('Model did not return valid JSON');
+      ctx.debug?.error(req.label, error);
+      throw error;
     }
   }
 
-  return coerceChangeItems(parsed);
+  return parsed;
 }
 
 function isFulfilled<T>(result: PromiseSettledResult<T>): result is PromiseFulfilledResult<T> {
@@ -399,10 +343,11 @@ function isFulfilled<T>(result: PromiseSettledResult<T>): result is PromiseFulfi
  * Summarizes a changelog with a two-stage structured pipeline:
  * 1. Extract: each changelog chunk is converted to structured ChangeItems
  *    (pure extraction — a task small models do reliably).
- * 2. Reduce: the combined items are merged, net-change-filtered (e.g. a bug
- *    introduced and fixed within the range disappears), and the most important
- *    are selected within a size budget derived from the upgrade's scale.
- * The reduce stage is skipped when one chunk already fits the budget.
+ * 2. Reduce: the model returns an id-only plan (which candidates to merge,
+ *    which to drop as undone within the range); the merge and the size-budget
+ *    selection are applied in code, not by the model. Skipped only for a
+ *    single-version, within-budget changelog where there is nothing to reduce;
+ *    the intra-range-fix elision runs in code regardless.
  */
 export async function summarizeChangelog(
   packageInfo: PackageWithChangelog,
@@ -436,8 +381,9 @@ export async function summarizeChangelog(
   const ctx: LlmContext = {
     create: options.createCompletion ?? makeOpenAICreate(apiKey),
     model,
-    compat: options.compat ?? { formatIndex: 0, dropTemperature: false },
+    compat: options.compat ?? { dropTemperature: false },
     run: options.limiter ?? createLimiter(options.concurrency ?? DEFAULT_CONCURRENCY),
+    debug: createLlmDebugLogger(options.debug),
   };
 
   try {
@@ -457,11 +403,15 @@ export async function summarizeChangelog(
     });
 
     const extractionResults = await Promise.allSettled(
-      chunks.map((chunk, index) =>
-        requestChangeItems(
-          ctx,
-          createExtractionPrompt(name, currentVersion, latestVersion, chunk, index, chunks.length),
-          EXTRACTION_MAX_TOKENS
+      chunks.map(async (chunk, index) =>
+        coerceChangeItems(
+          await requestJson(ctx, {
+            prompt: createExtractionPrompt(name, currentVersion, latestVersion, chunk, chunks.length),
+            systemPrompt: 'You are an expert at extracting structured information from software changelogs. Be precise and factual.',
+            schema: CHANGES_RESPONSE_SCHEMA,
+            maxTokens: EXTRACTION_MAX_TOKENS,
+            label: `${name} extract ${index + 1}/${chunks.length}`,
+          })
         )
       )
     );
@@ -482,22 +432,35 @@ export async function summarizeChangelog(
       clampedByLookback: omittedChunkCount > 0,
     };
 
-    // Drop intra-range fixes before reduce (no wasted attention on doomed
-    // items) and again after (in case reduce re-synthesizes one)
-    let items = dropIntraRangeFixes(dedupeChangeItems(extracted), currentVersion, latestVersion);
-
-    const needsReduce = items.length > 0 && (chunks.length > 1 || items.length > budget.targetItems);
-    if (needsReduce) {
-      const reducePrompt = createReducePrompt(
+    if (coverage.failedChunks > 0) {
+      ctx.debug?.event(
         name,
-        currentVersion,
-        latestVersion,
-        items,
-        budget,
-        omittedChunkCount > 0
+        `partial summary: ${coverage.failedChunks} of ${coverage.totalChunks} extraction chunk(s) failed — see the ERROR entries above for the cause`
+      );
+    }
+
+    // Drop intra-range fixes before reduce (no wasted attention on doomed
+    // items) and again after (in case the merge re-surfaces one)
+    let items = dropIntraRangeFixes(extracted, currentVersion, latestVersion);
+
+    // Reduce whenever cross-version reasoning could matter — more than one
+    // chunk, more than one released version in scope, or more items than the
+    // budget — so net-change merges/drops aren't lost on a single small chunk
+    // that happens to span several versions.
+    const needsReduce =
+      items.length > 0 && (chunks.length > 1 || versionCount > 1 || items.length > budget.targetItems);
+    if (needsReduce) {
+      const plan = coerceReductionPlan(
+        await requestJson(ctx, {
+          prompt: createReducePrompt(name, currentVersion, latestVersion, items),
+          systemPrompt: 'You are an expert at prioritizing and deduplicating software changelog items.',
+          schema: CHANGES_REDUCTION_SCHEMA,
+          maxTokens: budget.maxOutputTokens,
+          label: `${name} reduce`,
+        })
       );
       items = dropIntraRangeFixes(
-        dedupeChangeItems(await requestChangeItems(ctx, reducePrompt, budget.maxOutputTokens)),
+        applyReductionPlan(items, plan),
         currentVersion,
         latestVersion
       );
@@ -513,6 +476,7 @@ export async function summarizeChangelog(
       semverType,
     };
   } catch (error) {
+    ctx.debug?.error(name, error);
     const errorMessage = error instanceof Error ? error.message : String(error);
     return {
       ...packageInfo,
@@ -541,7 +505,7 @@ export async function summarizeChangelogs(
   const createCompletion =
     options.createCompletion ?? (apiKey ? makeOpenAICreate(apiKey) : undefined);
   const limiter = createLimiter(options.concurrency ?? DEFAULT_CONCURRENCY);
-  const compat: CompatState = { formatIndex: 0, dropTemperature: false };
+  const compat: CompatState = { dropTemperature: false };
 
   const results = await Promise.allSettled(
     packages.map(pkg => {
@@ -550,6 +514,7 @@ export async function summarizeChangelogs(
         limiter,
         compat,
         maxLookback: options.maxLookback,
+        debug: options.debug,
       });
       if (options.onProgress) {
         // Fire on settle so the counter advances even for packages that throw;

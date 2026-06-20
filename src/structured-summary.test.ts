@@ -1,7 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import {
   coerceChangeItems,
-  dedupeChangeItems,
+  coerceReductionPlan,
+  applyReductionPlan,
   dropIntraRangeFixes,
   sortChangeItems,
   enforceItemBudget,
@@ -92,28 +93,6 @@ describe('coerceChangeItems', () => {
   });
 });
 
-describe('dedupeChangeItems', () => {
-  it('merges items with effectively identical descriptions', () => {
-    const items = dedupeChangeItems([
-      item({ description: 'Removed Node 16 support.', category: 'other', importance: 'low', version: '5.2.0' }),
-      item({ description: 'removed node 16 support', category: 'breaking', importance: 'high', version: '5.0.0' }),
-    ]);
-    expect(items).toHaveLength(1);
-    // Keeps the most severe category/importance and the earliest version
-    expect(items[0].category).toBe('breaking');
-    expect(items[0].importance).toBe('high');
-    expect(items[0].version).toBe('5.0.0');
-  });
-
-  it('keeps distinct items', () => {
-    const items = dedupeChangeItems([
-      item({ description: 'Added X' }),
-      item({ description: 'Added Y' }),
-    ]);
-    expect(items).toHaveLength(2);
-  });
-});
-
 describe('dropIntraRangeFixes', () => {
   it('drops a security fix for a vulnerability introduced within the range (the chalk case)', () => {
     const items = [
@@ -163,6 +142,69 @@ describe('dropIntraRangeFixes', () => {
   it('handles version ranges for the current version', () => {
     const items = [item({ description: 'Fix', category: 'fix', introduced: '5.5.0' })];
     expect(dropIntraRangeFixes(items, '^5.3.0', '5.6.2')).toHaveLength(0);
+  });
+});
+
+describe('coerceReductionPlan', () => {
+  it('reads merges and drop lists', () => {
+    const plan = coerceReductionPlan({ merges: [{ ids: [0, 2], keep: 2 }], drop: [1] });
+    expect(plan).toEqual({ merges: [{ ids: [0, 2], keep: 2 }], drop: [1] });
+  });
+
+  it('falls back to the first id when keep is outside the group', () => {
+    const plan = coerceReductionPlan({ merges: [{ ids: [3, 4], keep: 9 }], drop: [] });
+    expect(plan.merges[0].keep).toBe(3);
+  });
+
+  it('drops malformed groups and coerces numeric strings', () => {
+    const plan = coerceReductionPlan({
+      merges: [{ ids: [], keep: 0 }, { ids: ['1', '2'], keep: '2' }, 'nope'],
+      drop: ['3', 4.5, 'x'],
+    });
+    expect(plan.merges).toEqual([{ ids: [1, 2], keep: 2 }]);
+    expect(plan.drop).toEqual([3]);
+  });
+
+  it('degrades to keep-everything for a non-conforming response', () => {
+    expect(coerceReductionPlan(null)).toEqual({ merges: [], drop: [] });
+    expect(coerceReductionPlan('text')).toEqual({ merges: [], drop: [] });
+  });
+});
+
+describe('applyReductionPlan', () => {
+  const items = [
+    item({ description: 'Now ships as ESM only', category: 'breaking', importance: 'high', version: '3.0.0' }),
+    item({ description: 'Migrated from CommonJS to ESM', category: 'feature', importance: 'medium', version: '2.9.0' }),
+    item({ description: 'Added a --json flag', category: 'feature', version: '3.0.0' }),
+    item({ description: 'Experimental cache, later removed', category: 'feature', version: '2.8.0' }),
+  ];
+
+  it('merges a group to the kept item, escalating category/importance', () => {
+    const result = applyReductionPlan(items, { merges: [{ ids: [0, 1], keep: 1 }], drop: [] });
+    // keep=1's wording survives, but the breaking category from id 0 wins
+    const merged = result.find(i => i.description === 'Migrated from CommonJS to ESM');
+    expect(merged?.category).toBe('breaking');
+    expect(merged?.importance).toBe('high');
+    expect(result).toHaveLength(3); // 0+1 merged, 2 and 3 pass through
+  });
+
+  it('removes dropped ids and passes through unmentioned ids', () => {
+    const result = applyReductionPlan(items, { merges: [], drop: [3] });
+    expect(result.map(i => i.description)).toEqual([
+      'Now ships as ESM only',
+      'Migrated from CommonJS to ESM',
+      'Added a --json flag',
+    ]);
+  });
+
+  it('ignores out-of-range ids and never double-counts a merged id', () => {
+    const result = applyReductionPlan(items, { merges: [{ ids: [0, 1, 99], keep: 0 }, { ids: [1, 2], keep: 2 }], drop: [] });
+    // id 1 is consumed by the first group, so the second group keeps only id 2
+    expect(result.map(i => i.description)).toEqual([
+      'Now ships as ESM only',
+      'Added a --json flag',
+      'Experimental cache, later removed',
+    ]);
   });
 });
 

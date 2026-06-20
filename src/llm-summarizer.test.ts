@@ -119,18 +119,23 @@ describe('summarizeChangelog', () => {
     expect(result.summary).toContain('[BREAKING] Removed the legacy API');
   });
 
-  it('extracts per chunk and reduces for long multi-version changelogs', async () => {
+  it('extracts per chunk and reduces by merging paraphrased candidates', async () => {
     const changelog = [
-      `## v3.0.0\n${'aaaa '.repeat(1200)}`,
+      `## v3.0.0\nchunk-a-marker ${'aaaa '.repeat(1200)}`,
       '---',
-      `## v2.5.0\n${'bbbb '.repeat(1200)}`,
+      `## v2.5.0\nchunk-b-marker ${'bbbb '.repeat(1200)}`,
     ].join('\n\n');
 
+    const esmA = { description: 'Now ships as ESM only', category: 'breaking', importance: 'high', version: '3.0.0' };
+    const esmB = { description: 'Migrated from CommonJS to ES modules', category: 'breaking', importance: 'high', version: '3.0.0' };
+
     const { create, calls } = makeFakeClient(params => {
-      if (userPrompt(params).includes('[candidate-changes]')) {
-        return fakeResponse({ changes: [BREAKING_ITEM] });
+      const prompt = userPrompt(params);
+      if (prompt.includes('[candidate-changes]')) {
+        // Reduce returns an id-only plan, never rewritten item text
+        return fakeResponse({ merges: [{ ids: [0, 1], keep: 0 }], drop: [] });
       }
-      return fakeResponse({ changes: [FEATURE_ITEM] });
+      return fakeResponse({ changes: [prompt.includes('chunk-a-marker') ? esmA : esmB] });
     });
 
     const result = await summarizeChangelog(
@@ -144,9 +149,14 @@ describe('summarizeChangelog', () => {
     expect(calls).toHaveLength(3);
     const reduceCall = calls[2];
     expect(userPrompt(reduceCall)).toContain('[candidate-changes]');
-    expect(userPrompt(reduceCall)).toContain(FEATURE_ITEM.description);
+    expect(reduceCall.response_format?.type).toBe('json_schema');
+    // Candidates are presented with ids for the model to reference
+    expect(userPrompt(reduceCall)).toContain('"id": 0');
+    expect(userPrompt(reduceCall)).toContain(esmA.description);
 
+    // The two paraphrases collapse to the kept candidate
     expect(result.changes).toHaveLength(1);
+    expect(result.changes?.[0].description).toBe('Now ships as ESM only');
     expect(result.changes?.[0].category).toBe('breaking');
   });
 
@@ -186,17 +196,21 @@ describe('summarizeChangelog', () => {
     expect(result.changes?.map(c => c.description)).toEqual(['Added a new template literal API']);
   });
 
-  it('includes net-change rules in both extraction and reduce prompts', async () => {
-    // Small single-chunk changelogs skip the reduce stage, so extraction must
-    // carry the net-change rules itself (e.g. don't report a fix for a
-    // vulnerability introduced within the upgrade range)
+  it('keeps net-change reasoning in the reduce prompt, not the extraction prompt', async () => {
+    // Separation of concerns: extraction lists every change; the reduce stage
+    // is the only place that reasons about what nets to nothing over the range.
     const changelog = [
       `## v3.0.0\n${'aaaa '.repeat(1200)}`,
       '---',
       `## v2.5.0\n${'bbbb '.repeat(1200)}`,
     ].join('\n\n');
 
-    const { create, calls } = makeFakeClient(() => fakeResponse({ changes: [FEATURE_ITEM] }));
+    const { create, calls } = makeFakeClient(params => {
+      if (userPrompt(params).includes('[candidate-changes]')) {
+        return fakeResponse({ merges: [], drop: [] });
+      }
+      return fakeResponse({ changes: [FEATURE_ITEM] });
+    });
 
     await summarizeChangelog(
       makePackage({ currentVersion: '2.4.0', latestVersion: '3.0.0', changelog }),
@@ -210,11 +224,17 @@ describe('summarizeChangelog', () => {
     expect(extractionCalls.length).toBeGreaterThan(0);
     expect(reduceCalls.length).toBeGreaterThan(0);
 
-    for (const call of [...extractionCalls, ...reduceCalls]) {
+    for (const call of extractionCalls) {
       const prompt = userPrompt(call);
-      expect(prompt).toContain('Report only the NET change for a user moving from 2.4.0 to 3.0.0');
-      expect(prompt).toContain('introduced in a later version within this range');
-      expect(prompt).toContain('final state');
+      expect(prompt).toContain('List every user-facing change');
+      expect(prompt).not.toContain('net effect');
+      expect(prompt).not.toContain('undone within');
+    }
+
+    for (const call of reduceCalls) {
+      const prompt = userPrompt(call);
+      expect(prompt).toContain('net effect of moving from 2.4.0 to 3.0.0');
+      expect(prompt).toContain('undone within this range');
     }
   });
 
@@ -319,7 +339,11 @@ describe('summarizeChangelog', () => {
       importance: 'medium',
       version: null,
     }));
-    const { create, calls } = makeFakeClient(() => fakeResponse({ changes: manyItems }));
+    const { create, calls } = makeFakeClient(params =>
+      userPrompt(params).includes('[candidate-changes]')
+        ? fakeResponse({ merges: [], drop: [] })
+        : fakeResponse({ changes: manyItems })
+    );
 
     // Patch upgrade with a tiny changelog → targetItems is 2
     const result = await summarizeChangelog(
@@ -343,24 +367,6 @@ describe('summarizeChangelog', () => {
     expect(calls).toHaveLength(1);
     expect(result.changes).toEqual([]);
     expect(result.summary).toBeNull();
-    expect(result.error).toBeUndefined();
-  });
-
-  it('falls back to json_object mode when the API rejects json_schema', async () => {
-    const { create, calls } = makeFakeClient(
-      () => {
-        throw new Error("400 Invalid parameter: 'response_format' of type 'json_schema' is not supported");
-      },
-      () => fakeResponse({ changes: [FEATURE_ITEM] })
-    );
-
-    const result = await summarizeChangelog(makePackage(), 'key', 'test-model', {
-      createCompletion: create,
-    });
-
-    expect(calls).toHaveLength(2);
-    expect(calls[1].response_format?.type).toBe('json_object');
-    expect(result.changes).toHaveLength(1);
     expect(result.error).toBeUndefined();
   });
 
@@ -396,17 +402,6 @@ describe('summarizeChangelog', () => {
     expect(result.changes).toHaveLength(1);
   });
 
-  it('parses JSON wrapped in code fences or prose', async () => {
-    const { create } = makeFakeClient(() =>
-      fakeResponse('Here you go:\n```json\n' + JSON.stringify({ changes: [FEATURE_ITEM] }) + '\n```')
-    );
-
-    const result = await summarizeChangelog(makePackage(), 'key', 'test-model', {
-      createCompletion: create,
-    });
-    expect(result.changes).toHaveLength(1);
-  });
-
   it('reports an error when the model keeps returning invalid output', async () => {
     const { create } = makeFakeClient(() => fakeResponse('not json, ever'));
 
@@ -420,7 +415,7 @@ describe('summarizeChangelog', () => {
   it('aggregates token usage across calls', async () => {
     const { create } = makeFakeClient(params => {
       if (userPrompt(params).includes('[candidate-changes]')) {
-        return fakeResponse({ changes: [BREAKING_ITEM] });
+        return fakeResponse({ merges: [], drop: [] });
       }
       return fakeResponse({
         changes: [
@@ -450,14 +445,14 @@ describe('summarizeChangelogs', () => {
 
   it('recovers every package when a compat fallback is discovered mid-flight', async () => {
     // Reproduces the concurrency race: all packages build their first request
-    // (with the strict format) before any rejection comes back. Every one of
-    // those requests is rejected, and every one must retry — not just the
-    // first to fail.
+    // (with temperature) before any rejection comes back. Every one of those
+    // requests is rejected, and every one must retry — not just the first to
+    // fail.
     const calls: ChatCompletionCreateParamsNonStreaming[] = [];
     const create: CreateChatCompletion = async params => {
       calls.push(params);
-      if (params.response_format?.type === 'json_schema') {
-        throw new Error("400 Invalid parameter: 'response_format' of type 'json_schema' is not supported");
+      if (params.temperature !== undefined) {
+        throw new Error("Unsupported value: 'temperature' does not support 0 with this model");
       }
       return fakeResponse({ changes: [FEATURE_ITEM] });
     };

@@ -11,6 +11,8 @@ import { formatReport } from '../src/output-formatter.js';
 import { loadConfig, getApiKey, getGitHubToken, getModel, DEFAULT_MODEL, estimateCost } from '../src/config.js';
 import { parseDependencyArg } from '../src/dependency-arg.js';
 import { createProgressReporter } from '../src/progress.js';
+import { createFileDebugLogger } from '../src/debug-logger.js';
+import { resolve } from 'path';
 
 /**
  * Prompts the user for confirmation
@@ -57,8 +59,15 @@ program
     parseMaxLookback,
     8
   )
-  .action(async (requestedDeps: string[], options: { packageJson?: string; color?: boolean; model?: string; all?: boolean; maxLookback?: number }) => {
+  .option(
+    '--debug',
+    'Write debug logs to dependency-news-debug.log in the current working directory.'
+  )
+  .action(async (requestedDeps: string[], options: { packageJson?: string; color?: boolean; model?: string; all?: boolean; maxLookback?: number; debug?: string | boolean }) => {
     try {
+      const debugLogger = options.debug ? createFileDebugLogger(resolve('dependency-news-debug.log')) : undefined;
+      if (debugLogger) console.log(chalk.gray('🐛 Debug logging enabled'));
+
       console.log(chalk.yellow.bold('\n⚠️  WARNING'));
       console.log(chalk.yellow('   This tool is experimental and should not be relied upon to correctly surface important updates.\n'));
 
@@ -179,6 +188,7 @@ program
         const packagesWithSummaries = await summarizeChangelogs(packagesWithChangelogs, apiKey, model, {
           maxLookback: options.maxLookback,
           onProgress: name => summaryProgress.complete(name),
+          debug: debugLogger,
         });
         summaryProgress.stop();
 
