@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parseReleaseTag, filterChangelogRange } from './changelog-finder.js';
+import { parseReleaseTag, filterChangelogRange, hasPagedPastCurrentVersion } from './changelog-finder.js';
 import type { GitHubRelease } from './types.js';
 
 describe('parseReleaseTag', () => {
@@ -57,6 +57,52 @@ describe('parseReleaseTag', () => {
       packageName: 'my-package',
       version: '1.2.3',
     });
+  });
+});
+
+describe('hasPagedPastCurrentVersion', () => {
+  const release = (tagName: string): GitHubRelease => ({ tag_name: tagName, body: 'notes' });
+
+  it('returns true when all target releases on the page are at or below the current version', () => {
+    expect(hasPagedPastCurrentVersion([release('v1.0.0'), release('v0.9.0')], null, '1.0.0')).toBe(true);
+  });
+
+  it('returns false when all releases are newer than the current version', () => {
+    expect(hasPagedPastCurrentVersion([release('v3.0.0'), release('v2.0.0')], null, '1.0.0')).toBe(false);
+  });
+
+  it('returns false for a page with no target-package releases', () => {
+    expect(hasPagedPastCurrentVersion([release('bar@0.5.0')], 'foo', '1.0.0')).toBe(false);
+    expect(hasPagedPastCurrentVersion([], 'foo', '1.0.0')).toBe(false);
+  });
+
+  it('is not fooled by an old-line maintenance release sharing a page with newer ones', () => {
+    // e.g. wrangler@3.114.9 published between wrangler@4.16.x releases
+    const page = [release('foo@4.16.1'), release('foo@3.114.9'), release('foo@4.16.0')];
+    expect(hasPagedPastCurrentVersion(page, 'foo', '4.4.0')).toBe(false);
+  });
+
+  it('ignores other packages in a monorepo', () => {
+    // Another package's newer release must not mask that foo is fully below current
+    const page = [release('bar@9.0.0'), release('foo@0.9.0')];
+    expect(hasPagedPastCurrentVersion(page, 'foo', '1.0.0')).toBe(true);
+  });
+
+  it('treats unscoped tags as the target package', () => {
+    expect(hasPagedPastCurrentVersion([release('v0.9.0')], 'foo', '1.0.0')).toBe(true);
+  });
+
+  it('handles scoped packages and version ranges', () => {
+    expect(hasPagedPastCurrentVersion([release('@scope/foo@1.0.0')], '@scope/foo', '^1.0.0')).toBe(true);
+    expect(hasPagedPastCurrentVersion([release('@scope/foo@1.5.0')], '@scope/foo', '^1.0.0')).toBe(false);
+  });
+
+  it('returns false when the current version cannot be parsed', () => {
+    expect(hasPagedPastCurrentVersion([release('v0.1.0')], null, 'garbage')).toBe(false);
+  });
+
+  it('ignores releases with unparseable tags', () => {
+    expect(hasPagedPastCurrentVersion([release('nightly-build')], null, '1.0.0')).toBe(false);
   });
 });
 
@@ -195,6 +241,30 @@ describe('filterChangelogRange', () => {
           makeRelease('foo@4.0.0'),
           makeRelease('v4.0.0'),
         ]);
+      });
+    });
+
+    describe('prerelease filtering', () => {
+      it('skips prerelease tags for stable-to-stable upgrades', () => {
+        const releases = [
+          makeRelease('v13.0.0'),
+          makeRelease('v13.0.0-0'),
+          makeRelease('v12.1.0'),
+        ];
+        const result = filterChangelogRange(releases, '12.0.0', '13.0.0', true);
+        expect(result).toEqual([makeRelease('v13.0.0'), makeRelease('v12.1.0')]);
+      });
+
+      it('keeps prereleases when only prereleases exist in the range', () => {
+        const releases = [makeRelease('v13.0.0-1'), makeRelease('v13.0.0-0')];
+        const result = filterChangelogRange(releases, '12.0.0', '13.0.0-1', true);
+        expect(result).toEqual(releases);
+      });
+
+      it('keeps prereleases when an endpoint is a prerelease', () => {
+        const releases = [makeRelease('v13.0.0-1'), makeRelease('v12.1.0')];
+        const result = filterChangelogRange(releases, '12.0.0-beta.1', '13.0.0-1', true);
+        expect(result).toEqual(releases);
       });
     });
 

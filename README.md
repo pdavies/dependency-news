@@ -1,13 +1,13 @@
 # dependency-news
 
-A CLI tool to discover and summarize dependency updates from your `package.json` file — or from explicit `name@version` arguments, with no `package.json` required. Use entirely at your own risk.
+A CLI tool to discover and summarize dependency updates from your `package.json` file — or for arbitrary dependencies, no `package.json` required. Use at your own risk.
 
 ## Features
 
 - 🔍 Discovers dependencies from `package.json`, or accepts them as arguments
 - 📡 Resolves latest versions from npm registry
 - 📝 Finds changelogs from GitHub releases or CHANGELOG.md files
-- 🤖 Summarizes changes using OpenAI's LLM
+- 🤖 Summarizes changes using OpenAI's LLM into structured, categorized items (breaking / security / deprecation / feature / fix / performance), sized to the scale of the upgrade — breaking and security changes are always kept
 
 ## Installation and usage
 
@@ -29,13 +29,13 @@ If you specify an explicit version for *every* argument with `name@version`, the
 npx dependency-news wrangler@4.42 @scope/pkg@1.2.3
 ```
 
-Partial versions are accepted and normalized (`4.42` → `4.42.0`, `4` → `4.0.0`). If you mix bare names with `name@version`, bare names are still looked up in `package.json`.
+### Controlling LLM cost
+
+For huge changelogs, `--max-lookback <n>` caps how much of it is processed: changelog data is summarized in chunks of roughly 8,000 characters, newest first, and anything beyond `n` chunks (default 8) is skipped.
 
 ## Configuration
 
-### API Keys
-
-#### OpenAI API Key
+### OpenAI API Key
 
 You can provide your OpenAI API key in one of two ways:
 
@@ -56,9 +56,9 @@ You can provide your OpenAI API key in one of two ways:
    }
    ```
 
-#### GitHub Token
+### GitHub Token
 
-A GitHub token is essential for packages with more than a few dependencies.
+A GitHub token is essential for packages with more than a few dependencies. It doesn't need any scopes unless you have private dependencies. Create a token at <https://github.com/settings/personal-access-tokens>.
 
 You can provide your GitHub token in one of two ways:
 
@@ -77,7 +77,3 @@ You can provide your GitHub token in one of two ways:
      }
    }
    ```
-
-**Creating a GitHub token:**
-
-Go to https://github.com/settings/personal-access-tokens. Your token doesn't need any scopes unless you have private dependencies.

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { Command } from 'commander';
+import { Command, InvalidArgumentError } from 'commander';
 import chalk from 'chalk';
 import { createInterface } from 'readline';
 import { discoverDependencies } from '../src/dependency-discovery.js';
@@ -8,8 +8,11 @@ import { resolveLatestVersions } from '../src/version-resolver.js';
 import { findChangelogs } from '../src/changelog-finder.js';
 import { summarizeChangelogs, getSemverType, getTokenUsage } from '../src/llm-summarizer.js';
 import { formatReport } from '../src/output-formatter.js';
-import { loadConfig, getApiKey, getGitHubToken, getModel, DEFAULT_MODEL } from '../src/config.js';
+import { loadConfig, getApiKey, getGitHubToken, getModel, DEFAULT_MODEL, estimateCost } from '../src/config.js';
 import { parseDependencyArg } from '../src/dependency-arg.js';
+import { createProgressReporter } from '../src/progress.js';
+import { createFileDebugLogger } from '../src/debug-logger.js';
+import { resolve } from 'path';
 
 /**
  * Prompts the user for confirmation
@@ -29,19 +32,42 @@ function promptUser(question: string): Promise<boolean> {
   });
 }
 
+function parseMaxLookback(value: string): number {
+  const parsed = parseInt(value, 10);
+  if (Number.isNaN(parsed) || parsed < 1) {
+    throw new InvalidArgumentError('Must be a positive integer.');
+  }
+  return parsed;
+}
+
 const program = new Command();
 
 program
   .name('dependency-news')
   .description('Discover and summarize dependency updates from package.json')
-  .version('0.2.0')
+  .version('0.3.0')
   .argument('[dependencies...]', 'Dependencies to check. Use name@version (e.g., "wrangler@4.42") to specify a base version, or just the name to use the version from package.json')
   .option('-p, --package-json <path>', 'Path to package.json', 'package.json')
   .option('--no-color', 'Disable colored output')
   .option('-m, --model <model>', `OpenAI model to use (default: ${DEFAULT_MODEL})`)
   .option('-a, --all', 'Show complete changelogs instead of summaries (skips LLM summarization)')
-  .action(async (requestedDeps: string[], options: { packageJson?: string; color?: boolean; model?: string; all?: boolean }) => {
+  .option(
+    '--max-lookback <n>',
+    'Caps the changelog data processed per dependency, controlling LLM cost for dependencies that are many versions behind. ' +
+      'Measured in chunks of ~8,000 characters; the newest changelog entries are kept and older ones beyond the cap are skipped. ' +
+      'Raise it for more complete coverage of large upgrades, lower it to spend less.',
+    parseMaxLookback,
+    8
+  )
+  .option(
+    '--debug',
+    'Write debug logs to dependency-news-debug.log in the current working directory.'
+  )
+  .action(async (requestedDeps: string[], options: { packageJson?: string; color?: boolean; model?: string; all?: boolean; maxLookback?: number; debug?: string | boolean }) => {
     try {
+      const debugLogger = options.debug ? createFileDebugLogger(resolve('dependency-news-debug.log')) : undefined;
+      if (debugLogger) console.log(chalk.gray('🐛 Debug logging enabled'));
+
       console.log(chalk.yellow.bold('\n⚠️  WARNING'));
       console.log(chalk.yellow('   This tool is experimental and should not be relied upon to correctly surface important updates.\n'));
 
@@ -149,22 +175,37 @@ program
         console.log(chalk.cyan('📄 Showing complete changelogs (--all)...\n'));
       }
 
-      console.log('📝 Finding changelogs...');
-      const packagesWithChangelogs = await findChangelogs(packagesWithVersions, githubToken);
+      const changelogProgress = createProgressReporter('📝 Finding changelogs', packagesWithVersions.length);
+      const packagesWithChangelogs = await findChangelogs(
+        packagesWithVersions,
+        githubToken,
+        name => changelogProgress.complete(name)
+      );
+      changelogProgress.stop();
 
       if (apiKey && !options.all) {
-        console.log(`🤖 Summarizing changes (with ${model})...`);
-        const packagesWithSummaries = await summarizeChangelogs(packagesWithChangelogs, apiKey, model);
-        
+        const summaryProgress = createProgressReporter(`🤖 Summarizing changes (with ${model})`, packagesWithChangelogs.length);
+        const packagesWithSummaries = await summarizeChangelogs(packagesWithChangelogs, apiKey, model, {
+          maxLookback: options.maxLookback,
+          onProgress: name => summaryProgress.complete(name),
+          debug: debugLogger,
+        });
+        summaryProgress.stop();
+
         console.log(formatReport(packagesWithSummaries, false));
         
         // Display token usage from global tracker
         const tokenUsage = getTokenUsage();
         if (tokenUsage.totalTokens > 0) {
           console.log(chalk.gray('\n📊 Token Usage:'));
-          console.log(chalk.gray(`   Prompt tokens: ${tokenUsage.promptTokens.toLocaleString()}`));
-          console.log(chalk.gray(`   Completion tokens: ${tokenUsage.completionTokens.toLocaleString()}`));
-          console.log(chalk.gray(`   Total tokens: ${chalk.bold(tokenUsage.totalTokens.toLocaleString())}\n`));
+          console.log(chalk.gray(`   ${chalk.bold(tokenUsage.totalTokens.toLocaleString())} (${tokenUsage.promptTokens.toLocaleString()} in, ${tokenUsage.completionTokens.toLocaleString()} out)`));
+
+          const cost = estimateCost(model, tokenUsage.promptTokens, tokenUsage.completionTokens);
+          if (cost !== null) {
+            console.log(chalk.gray(`   Estimated cost: ${chalk.bold(`$${cost.toFixed(4)}`)} (${model})\n`));
+          } else {
+            console.log('');
+          }
         }
       } else {
         // Output without summaries (show full changelogs)
