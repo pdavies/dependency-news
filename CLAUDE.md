@@ -8,7 +8,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Commands
 
-- `npm run build` — compile TypeScript (`tsc`)
+- `npm run build` — clean `dist/` and compile (`tsc -p tsconfig.build.json`, which excludes tests so they don't ship in the published package; `tsconfig.json` keeps them for the editor)
+- `npm run typecheck` — typecheck the whole project including tests, no emit
 - `npm test` — run tests (Vitest, single run)
 - `npm run test:watch` — run tests in watch mode
 - `npm run dev` — TypeScript watch mode

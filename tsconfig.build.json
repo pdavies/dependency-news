@@ -1,0 +1,7 @@
+{
+  // Build-only config: what `npm run build` emits into dist/ (and therefore
+  // what `files: ["dist"]` publishes). Tests are excluded here but stay in
+  // tsconfig.json so the editor and `npm run typecheck` still cover them.
+  "extends": "./tsconfig.json",
+  "exclude": ["node_modules", "dist", "**/*.test.ts"]
+}
