@@ -63,7 +63,7 @@ export const CHANGES_RESPONSE_SCHEMA: ResponseSchema = {
               type: 'string',
               enum: [...CHANGE_CATEGORIES],
               description:
-                'Exactly one of: breaking (existing code or config may need to change as a result of this update); security (fixes or mitigates a vulnerability); deprecation; feature (a new capability or option); fix (corrects unintended behaviour); performance (faster or smaller with no behaviour change); other (user-facing but none of the above).',
+                'Exactly one of: breaking (flagged as breaking or clearly changes documented behaviour in a way that is likely to break existing code); security (fixes or mitigates a vulnerability); deprecation; feature (a new capability or option); fix (corrects unintended behaviour); performance (faster or smaller with no behaviour change); other (user-facing but none of the above).',
             },
             importance: {
               type: 'string',
