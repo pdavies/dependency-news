@@ -44,7 +44,7 @@ describe('formatReport with structured changes', () => {
     const report = formatReport([
       makePackage({
         changes: [{ description: 'A change', category: 'feature', importance: 'medium', version: null, introduced: null }],
-        coverage: { totalChunks: 8, failedChunks: 2, oldestVersionConsidered: '1.2.0', clampedByLookback: false },
+        coverage: { totalChunks: 8, failedChunks: 2, oldestVersionConsidered: '1.2.0', clampedByLookback: false, truncatedVersions: [] },
       }),
     ]);
     expect(report).toContain('Partial summary: 2 of 8 parts of the changelog failed to summarize');
@@ -55,7 +55,7 @@ describe('formatReport with structured changes', () => {
     const report = formatReport([
       makePackage({
         changes: [{ description: 'A change', category: 'feature', importance: 'medium', version: null, introduced: null }],
-        coverage: { totalChunks: 8, failedChunks: 0, oldestVersionConsidered: '4.74.0', clampedByLookback: true },
+        coverage: { totalChunks: 8, failedChunks: 0, oldestVersionConsidered: '4.74.0', clampedByLookback: true, truncatedVersions: [] },
       }),
     ]);
     expect(report).toContain('Only looked as far back as v4.74.0');
@@ -63,15 +63,36 @@ describe('formatReport with structured changes', () => {
     expect(report).not.toContain('Partial summary');
   });
 
+  it('warns which releases had oversized notes that were only partially read', () => {
+    const report = formatReport([
+      makePackage({
+        changes: [{ description: 'A change', category: 'feature', importance: 'medium', version: null, introduced: null }],
+        coverage: { totalChunks: 2, failedChunks: 0, oldestVersionConsidered: '1.1.0', clampedByLookback: false, truncatedVersions: ['2.0.0', '1.5.0'] },
+      }),
+    ]);
+    expect(report).toContain('Release notes too large to read fully: v2.0.0, v1.5.0');
+  });
+
+  it('still warns about truncation when the oversized section had no version', () => {
+    const report = formatReport([
+      makePackage({
+        changes: [{ description: 'A change', category: 'feature', importance: 'medium', version: null, introduced: null }],
+        coverage: { totalChunks: 2, failedChunks: 0, oldestVersionConsidered: '1.1.0', clampedByLookback: false, truncatedVersions: [null] },
+      }),
+    ]);
+    expect(report).toContain('Release notes too large to read fully: part of the changelog');
+  });
+
   it('shows no coverage warnings for a complete summary', () => {
     const report = formatReport([
       makePackage({
         changes: [{ description: 'A change', category: 'feature', importance: 'medium', version: null, introduced: null }],
-        coverage: { totalChunks: 2, failedChunks: 0, oldestVersionConsidered: '1.1.0', clampedByLookback: false },
+        coverage: { totalChunks: 2, failedChunks: 0, oldestVersionConsidered: '1.1.0', clampedByLookback: false, truncatedVersions: [] },
       }),
     ]);
     expect(report).not.toContain('Partial summary');
     expect(report).not.toContain('Only looked as far back as');
+    expect(report).not.toContain('too large to read fully');
   });
 
   it('skips up-to-date packages', () => {

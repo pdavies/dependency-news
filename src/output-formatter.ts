@@ -74,6 +74,16 @@ function formatCoverageNotices(coverage: SummaryCoverage | undefined): string[] 
       )
     );
   }
+  if (coverage.truncatedVersions.length > 0) {
+    const named = coverage.truncatedVersions.filter((v): v is string => v !== null);
+    const what =
+      named.length > 0 ? named.map(v => `v${v}`).join(', ') : 'part of the changelog';
+    notices.push(
+      chalk.yellow(
+        `⚠ Release notes too large to read fully: ${what} — only the beginning of each was summarized`
+      )
+    );
+  }
   return notices;
 }
 

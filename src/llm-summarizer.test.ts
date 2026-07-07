@@ -1,4 +1,7 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { mkdtempSync, rmSync } from 'fs';
+import { join } from 'path';
+import { tmpdir } from 'os';
 import type { ChatCompletion, ChatCompletionCreateParamsNonStreaming } from 'openai/resources/chat/completions';
 import {
   summarizeChangelog,
@@ -8,6 +11,7 @@ import {
   resetTokenUsage,
 } from './llm-summarizer.js';
 import type { CreateChatCompletion } from './llm-summarizer.js';
+import { EXTRACTION_PROMPT_VERSION, openExtractionCache } from './llm-cache.js';
 import type { PackageWithChangelog } from './types.js';
 
 function fakeResponse(payload: unknown): ChatCompletion {
@@ -226,15 +230,21 @@ describe('summarizeChangelog', () => {
 
     for (const call of extractionCalls) {
       const prompt = userPrompt(call);
-      expect(prompt).toContain('List every user-facing change');
+      expect(prompt).toContain('List every change that affects users');
       expect(prompt).not.toContain('net effect');
-      expect(prompt).not.toContain('undone within');
+      // Range-independent by design: extraction results are cached per release
+      // and must be valid for any future upgrade window, so the prompt must
+      // not mention the upgrade endpoints (see llm-cache.ts). The current
+      // version never appears in the changelog itself, so it must not appear
+      // in the prompt at all.
+      expect(prompt).not.toContain('upgraded');
+      expect(prompt).not.toContain('2.4.0');
     }
 
     for (const call of reduceCalls) {
       const prompt = userPrompt(call);
       expect(prompt).toContain('net effect of moving from 2.4.0 to 3.0.0');
-      expect(prompt).toContain('undone within this range');
+      expect(prompt).toContain('cancel out');
     }
   });
 
@@ -282,6 +292,7 @@ describe('summarizeChangelog', () => {
       failedChunks: 0,
       oldestVersionConsidered: '3.0.0',
       clampedByLookback: true,
+      truncatedVersions: [],
     });
   });
 
@@ -314,6 +325,7 @@ describe('summarizeChangelog', () => {
       failedChunks: 1,
       oldestVersionConsidered: '2.5.0',
       clampedByLookback: false,
+      truncatedVersions: [],
     });
   });
 
@@ -329,6 +341,7 @@ describe('summarizeChangelog', () => {
       failedChunks: 0,
       oldestVersionConsidered: '2.0.0',
       clampedByLookback: false,
+      truncatedVersions: [],
     });
   });
 
@@ -435,6 +448,220 @@ describe('summarizeChangelog', () => {
     );
 
     expect(getTokenUsage()).toEqual({ promptTokens: 200, completionTokens: 100, totalTokens: 300 });
+  });
+});
+
+describe('summarizeChangelog with extraction cache', () => {
+  let cacheRoot: string;
+
+  beforeEach(() => {
+    resetTokenUsage();
+    cacheRoot = mkdtempSync(join(tmpdir(), 'dep-news-summarizer-cache-'));
+  });
+
+  afterEach(() => {
+    rmSync(cacheRoot, { recursive: true, force: true });
+  });
+
+  const openCache = () => openExtractionCache({ model: 'test-model', root: cacheRoot });
+
+  /** One ~3k-char release section; two of these pack into one ~8k chunk. */
+  function releaseSection(version: string): string {
+    return `## v${version}\nmarker-${version} ${'x'.repeat(3000)}`;
+  }
+
+  /** One ~6k-char release section; each one becomes its own chunk. */
+  function bigReleaseSection(version: string): string {
+    return `## v${version}\nmarker-${version} ${'x'.repeat(6000)}`;
+  }
+
+  /**
+   * Extraction handler that returns one item per release marker visible in
+   * the prompt (with the matching `version`, so write-back attribution can
+   * file each item under its release); reduce calls get an empty plan.
+   */
+  function markerClient(versions: string[]) {
+    return makeFakeClient(params => {
+      const prompt = userPrompt(params);
+      if (prompt.includes('[candidate-changes]')) {
+        return fakeResponse({ merges: [], drop: [] });
+      }
+      const changes = versions
+        .filter(version => prompt.includes(`marker-${version}`))
+        .map(version => ({
+          description: `Change in ${version}`,
+          category: 'feature',
+          importance: 'medium',
+          version,
+        }));
+      return fakeResponse({ changes });
+    });
+  }
+
+  const extractionCalls = (calls: ChatCompletionCreateParamsNonStreaming[]) =>
+    calls.filter(call => !userPrompt(call).includes('[candidate-changes]'));
+
+  it('serves a repeat run entirely from cache, with zero LLM calls', async () => {
+    const { create, calls } = makeFakeClient(() =>
+      fakeResponse({ changes: [BREAKING_ITEM, FEATURE_ITEM] })
+    );
+    const first = await summarizeChangelog(makePackage(), 'key', 'test-model', {
+      createCompletion: create,
+      cache: openCache(),
+    });
+    expect(calls).toHaveLength(1);
+
+    const forbidden: CreateChatCompletion = async () => {
+      throw new Error('the warm run must not call the LLM');
+    };
+    const second = await summarizeChangelog(makePackage(), 'key', 'test-model', {
+      createCompletion: forbidden,
+      cache: openCache(),
+    });
+
+    expect(second.error).toBeUndefined();
+    expect(second.changes).toEqual(first.changes);
+    expect(second.coverage).toEqual({
+      totalChunks: 0,
+      failedChunks: 0,
+      oldestVersionConsidered: '2.0.0',
+      clampedByLookback: false,
+      truncatedVersions: [],
+    });
+  });
+
+  it('only extracts the new release when the version window shifts and chunks re-phase', async () => {
+    // Run 1: four ~3k releases pack pairwise into chunks [1.3, 1.2], [1.1, 1.0].
+    const oldVersions = ['1.3.0', '1.2.0', '1.1.0', '1.0.0'];
+    const run1 = markerClient(oldVersions);
+    await summarizeChangelog(
+      makePackage({
+        currentVersion: '0.9.0',
+        latestVersion: '1.3.0',
+        changelog: oldVersions.map(releaseSection).join('\n\n'),
+      }),
+      'key',
+      'test-model',
+      { createCompletion: run1.create, cache: openCache() }
+    );
+    expect(extractionCalls(run1.calls)).toHaveLength(2);
+
+    // Run 2: 1.4.0 is prepended, so a chunk-keyed cache would see every
+    // boundary shift ([1.4, 1.3], [1.2, 1.1], [1.0]) and miss across the
+    // board. Keyed per release, only 1.4.0 is missing.
+    const allVersions = ['1.4.0', ...oldVersions];
+    const run2 = markerClient(allVersions);
+    const result = await summarizeChangelog(
+      makePackage({
+        currentVersion: '0.9.0',
+        latestVersion: '1.4.0',
+        changelog: allVersions.map(releaseSection).join('\n\n'),
+      }),
+      'key',
+      'test-model',
+      { createCompletion: run2.create, cache: openCache() }
+    );
+
+    const run2Extractions = extractionCalls(run2.calls);
+    expect(run2Extractions).toHaveLength(1);
+    expect(userPrompt(run2Extractions[0])).toContain('marker-1.4.0');
+    expect(userPrompt(run2Extractions[0])).not.toContain('marker-1.3.0');
+    // The report still covers every release — the rest came from cache
+    expect(result.changes?.map(c => c.description).sort()).toEqual(
+      allVersions.map(v => `Change in ${v}`).sort()
+    );
+  });
+
+  it('does not cache a failed chunk, so the next run retries exactly that chunk', async () => {
+    const changelog = [bigReleaseSection('3.0.0'), bigReleaseSection('2.5.0')].join('\n\n');
+    const pkg = makePackage({ currentVersion: '2.4.0', latestVersion: '3.0.0', changelog });
+
+    const run1 = makeFakeClient(params => {
+      const prompt = userPrompt(params);
+      if (prompt.includes('[candidate-changes]')) return fakeResponse({ merges: [], drop: [] });
+      if (prompt.includes('marker-2.5.0')) throw new Error('boom');
+      return fakeResponse({ changes: [{ ...FEATURE_ITEM, version: '3.0.0' }] });
+    });
+    const first = await summarizeChangelog(pkg, 'key', 'test-model', {
+      createCompletion: run1.create,
+      cache: openCache(),
+    });
+    expect(first.coverage?.failedChunks).toBe(1);
+
+    const run2 = markerClient(['3.0.0', '2.5.0']);
+    const second = await summarizeChangelog(pkg, 'key', 'test-model', {
+      createCompletion: run2.create,
+      cache: openCache(),
+    });
+
+    // 3.0.0 was cached by run 1; only the failed 2.5.0 chunk is retried
+    const retried = extractionCalls(run2.calls);
+    expect(retried).toHaveLength(1);
+    expect(userPrompt(retried[0])).toContain('marker-2.5.0');
+    expect(second.coverage).toMatchObject({ totalChunks: 1, failedChunks: 0 });
+  });
+
+  it('reports truncated releases in coverage, on cold and warm runs alike', async () => {
+    // A single release bigger than one chunk (~8k) gets cut at the chunk
+    // limit; the tail is never read, which coverage must say
+    const changelog = `## v3.0.0\nmarker-3.0.0 ${'x'.repeat(9000)}`;
+    const pkg = makePackage({ currentVersion: '2.9.0', latestVersion: '3.0.0', changelog });
+
+    const run1 = markerClient(['3.0.0']);
+    const cold = await summarizeChangelog(pkg, 'key', 'test-model', {
+      createCompletion: run1.create,
+      cache: openCache(),
+    });
+    expect(cold.coverage?.truncatedVersions).toEqual(['3.0.0']);
+
+    // The cached entry was extracted from the same truncated text, so the
+    // warning must survive the run that never touches the LLM
+    const forbidden: CreateChatCompletion = async () => {
+      throw new Error('the warm run must not call the LLM');
+    };
+    const warm = await summarizeChangelog(pkg, 'key', 'test-model', {
+      createCompletion: forbidden,
+      cache: openCache(),
+    });
+    expect(warm.coverage?.truncatedVersions).toEqual(['3.0.0']);
+  });
+
+  it('extends past the lookback window through contiguously cached releases only', async () => {
+    const versions = ['4.4.0', '4.3.0', '4.2.0', '4.1.0'];
+    const changelog = versions.map(bigReleaseSection).join('\n\n');
+    const pkg = makePackage({ currentVersion: '4.0.0', latestVersion: '4.4.0', changelog });
+
+    // Warm the cache for all four releases, then knock out 4.2.0 — the
+    // documented way to force one release's re-extraction is deleting its file
+    const run1 = markerClient(versions);
+    await summarizeChangelog(pkg, 'key', 'test-model', {
+      createCompletion: run1.create,
+      cache: openCache(),
+    });
+    rmSync(join(cacheRoot, 'extract', `v${EXTRACTION_PROMPT_VERSION}`, 'test-model', 'left-pad', '4.2.0.json'));
+
+    // Window of 1 chunk = 4.4.0 (cached). Beyond it: 4.3.0 is cached and
+    // included for free; 4.2.0 is a miss, which under the cost cap is never
+    // extracted and stops the walk — so 4.1.0 stays excluded despite being
+    // cached, keeping coverage contiguous.
+    const run2 = markerClient(versions);
+    const result = await summarizeChangelog(pkg, 'key', 'test-model', {
+      createCompletion: run2.create,
+      cache: openCache(),
+      maxLookback: 1,
+    });
+
+    expect(extractionCalls(run2.calls)).toHaveLength(0);
+    expect(result.changes?.map(c => c.description).sort()).toEqual([
+      'Change in 4.3.0',
+      'Change in 4.4.0',
+    ]);
+    expect(result.coverage).toMatchObject({
+      totalChunks: 0,
+      oldestVersionConsidered: '4.3.0',
+      clampedByLookback: true,
+      truncatedVersions: [],
+    });
   });
 });
 
