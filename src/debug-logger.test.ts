@@ -40,6 +40,6 @@ describe('createFileDebugLogger', () => {
     expect(contents).toContain('first run');
     expect(contents).toContain('second run');
     // Each run writes its own header, so runs are distinguishable
-    expect(contents.match(/# dependency-news debug log — run at/g)).toHaveLength(2);
+    expect(contents.match(/Logger initialized/g)).toHaveLength(2);
   });
 });
