@@ -123,6 +123,47 @@ describe('summarizeChangelog', () => {
     expect(result.summary).toContain('[BREAKING] Removed the legacy API');
   });
 
+  it("never sends another package's release notes embedded in a release body to the LLM", async () => {
+    // facebook/react's v19.2.0 release body embeds eslint-plugin-react-hooks
+    // 6.1.0's notes under their own version header
+    const changelog = [
+      '## v19.2.0',
+      '- Added the <Activity /> API',
+      '',
+      '## eslint-plugin-react-hooks@6.1.0',
+      '- **Breaking:** Require Node.js 18 or newer.',
+    ].join('\n');
+    const { create, calls } = makeFakeClient(() =>
+      fakeResponse({
+        changes: [
+          {
+            description: 'Added the <Activity /> API',
+            category: 'feature',
+            importance: 'high',
+            version: '19.2.0',
+          },
+        ],
+      })
+    );
+
+    const result = await summarizeChangelog(
+      makePackage({
+        name: 'react',
+        currentVersion: '^19.0.0',
+        latestVersion: '19.2.7',
+        changelog,
+      }),
+      'key',
+      'test-model',
+      { createCompletion: create }
+    );
+
+    expect(result.error).toBeUndefined();
+    expect(calls).toHaveLength(1);
+    expect(userPrompt(calls[0])).toContain('Activity');
+    expect(userPrompt(calls[0])).not.toContain('Node.js 18');
+  });
+
   it('extracts per chunk and reduces by merging paraphrased candidates', async () => {
     const changelog = [
       `## v3.0.0\nchunk-a-marker ${'aaaa '.repeat(1200)}`,

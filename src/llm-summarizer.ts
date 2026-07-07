@@ -6,7 +6,13 @@ import type {
 import { parse } from 'semver';
 import { extractMinVersion } from './version-utils.js';
 import { DEFAULT_MODEL } from './config.js';
-import { cleanChangelog, splitIntoSections, chunkSections, sectionExceedsChunk } from './changelog-preprocessor.js';
+import {
+  cleanChangelog,
+  splitIntoSections,
+  dropForeignSections,
+  chunkSections,
+  sectionExceedsChunk,
+} from './changelog-preprocessor.js';
 import type { ChangelogChunk, ChangelogSection } from './changelog-preprocessor.js';
 import { attributeItemsToSections } from './llm-cache.js';
 import type { ExtractionCache } from './llm-cache.js';
@@ -403,7 +409,12 @@ export async function summarizeChangelog(
       return { ...packageInfo, summary: null, changes: [], semverType };
     }
 
-    const sections = splitIntoSections(cleaned);
+    const sections = dropForeignSections(
+      splitIntoSections(cleaned),
+      name,
+      currentVersion,
+      latestVersion
+    );
 
     // Window pass: --max-lookback exists to control LLM cost, so what it caps
     // is fresh LLM work — the newest maxLookback chunks are the window where

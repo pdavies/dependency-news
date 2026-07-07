@@ -1,4 +1,5 @@
 import { parse } from 'semver';
+import { extractMinVersion } from './version-utils.js';
 
 /**
  * A contiguous slice of a changelog. Sections are cut at version-bearing
@@ -17,6 +18,12 @@ import { parse } from 'semver';
 export interface ChangelogSection {
   /** Version parsed from the section's header line, if any */
   version: string | null;
+  /**
+   * Package name when the header scopes the version to a package, monorepo
+   * release style ("## foo@4.2.0", "## @scope/foo@4.2.0"); null for plain
+   * version headers ("## v4.2.0").
+   */
+  packageName?: string | null;
   text: string;
 }
 
@@ -142,10 +149,15 @@ export function sectionExceedsChunk(
   return section.text.length > maxChunkChars;
 }
 
-function extractVersionFromHeader(headerText: string): string | null {
+function parseVersionHeader(
+  headerText: string
+): { version: string; packageName: string | null } | null {
   const match = headerText.match(/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)/);
-  if (!match) return null;
-  return parse(match[1])?.version ?? match[1];
+  if (!match || match.index === undefined) return null;
+  const version = parse(match[1])?.version ?? match[1];
+  // "name@version" scopes the release to a package (monorepo release tags)
+  const scope = headerText.slice(0, match.index).match(/(@[\w.-]+\/[\w.-]+|[\w.-]+)@$/);
+  return { version, packageName: scope ? scope[1] : null };
 }
 
 /**
@@ -158,10 +170,11 @@ export function splitIntoSections(changelog: string): ChangelogSection[] {
   const sections: ChangelogSection[] = [];
   let currentLines: string[] = [];
   let currentVersion: string | null = null;
+  let currentPackageName: string | null = null;
 
   const flush = () => {
     const text = currentLines.join('\n').trim();
-    if (text) sections.push({ version: currentVersion, text });
+    if (text) sections.push({ version: currentVersion, packageName: currentPackageName, text });
     currentLines = [];
   };
 
@@ -171,15 +184,17 @@ export function splitIntoSections(changelog: string): ChangelogSection[] {
     if (/^-{3,}$/.test(trimmed)) {
       flush();
       currentVersion = null;
+      currentPackageName = null;
       continue;
     }
 
     const headerMatch = trimmed.match(/^#{1,6}\s+(.*)$/);
     if (headerMatch) {
-      const version = extractVersionFromHeader(headerMatch[1]);
-      if (version) {
+      const header = parseVersionHeader(headerMatch[1]);
+      if (header) {
         flush();
-        currentVersion = version;
+        currentVersion = header.version;
+        currentPackageName = header.packageName;
       }
     }
 
@@ -188,6 +203,41 @@ export function splitIntoSections(changelog: string): ChangelogSection[] {
   flush();
 
   return sections;
+}
+
+/**
+ * Drops sections that belong to a different package or a different
+ * version range. Release bodies sometimes embed another package's notes under
+ * a version-bearing header (facebook/react's v19.2.0 notes contain
+ * "## eslint-plugin-react-hooks@6.1.0").
+ *
+ * We check for a mismatched package name, then additionally do a best-effort
+ * range check, which catches anything for an obviously wrong version number,
+ * i.e. it falls outside the range of what versions we're summarizing from and to
+ */
+export function dropForeignSections(
+  sections: ChangelogSection[],
+  packageName: string,
+  currentVersion: string,
+  latestVersion: string
+): ChangelogSection[] {
+  const ownSections = sections.filter(
+    section => !section.packageName || section.packageName === packageName
+  );
+
+  const current = parse(extractMinVersion(currentVersion));
+  const latest = parse(latestVersion);
+  if (!current || !latest) return ownSections;
+
+  // true / false / null = in range / out of range / no judgeable version
+  const inRange = (section: ChangelogSection): boolean | null => {
+    const version = section.version ? parse(section.version) : null;
+    if (!version) return null;
+    return version.compare(current) > 0 && version.compare(latest) <= 0;
+  };
+
+  if (!ownSections.some(section => inRange(section) === true)) return ownSections;
+  return ownSections.filter(section => inRange(section) !== false);
 }
 
 /**

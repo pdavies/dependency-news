@@ -1,5 +1,10 @@
 import { describe, it, expect } from 'vitest';
-import { cleanChangelog, splitIntoSections, chunkSections } from './changelog-preprocessor.js';
+import {
+  cleanChangelog,
+  splitIntoSections,
+  dropForeignSections,
+  chunkSections,
+} from './changelog-preprocessor.js';
 import type { ChangelogSection } from './changelog-preprocessor.js';
 
 describe('cleanChangelog', () => {
@@ -113,6 +118,29 @@ describe('splitIntoSections', () => {
     expect(sections.map(s => s.version)).toEqual(['3.1.0', '3.0.0']);
   });
 
+  it('records the package name from scoped headers, null from plain ones', () => {
+    const input = [
+      '## eslint-plugin-react-hooks@6.1.0',
+      '- A',
+      '',
+      '---',
+      '',
+      '## @scope/pkg@3.0.0',
+      '- B',
+      '',
+      '---',
+      '',
+      '## v2.0.0',
+      '- C',
+    ].join('\n');
+    const sections = splitIntoSections(input);
+    expect(sections.map(s => s.packageName)).toEqual([
+      'eslint-plugin-react-hooks',
+      '@scope/pkg',
+      null,
+    ]);
+  });
+
   it('splits CHANGELOG.md style headers with dates', () => {
     const input = [
       '## [2.1.0] - 2024-03-01',
@@ -146,6 +174,60 @@ describe('splitIntoSections', () => {
     expect(sections).toHaveLength(2);
     expect(sections[0].version).toBeNull();
     expect(sections[1].version).toBe('1.2.0');
+  });
+});
+
+describe('dropForeignSections', () => {
+  const section = (
+    version: string | null,
+    packageName: string | null = null
+  ): ChangelogSection => ({
+    version,
+    packageName,
+    text: `## ${version ?? 'preamble'}\n- something`,
+  });
+
+  it("drops another package's release notes embedded inside a release body", () => {
+    // facebook/react's v19.2.0 release body embeds the plugin's notes under
+    // "## eslint-plugin-react-hooks@6.1.0", which splitIntoSections cuts into
+    // a section of its own
+    const sections = splitIntoSections(
+      [
+        '## v19.2.0',
+        '- Added the <Activity /> API',
+        '',
+        '## eslint-plugin-react-hooks@6.1.0',
+        '- **Breaking:** Require Node.js 18 or newer.',
+        '',
+        '---',
+        '',
+        '## react@19.1.0',
+        '- Own scoped release',
+      ].join('\n')
+    );
+
+    const kept = dropForeignSections(sections, 'react', '^19.0.0', '19.2.7');
+    expect(kept.map(s => s.version)).toEqual(['19.2.0', '19.1.0']);
+  });
+
+  it('drops out-of-range sections when others are in range', () => {
+    const kept = dropForeignSections(
+      [section('19.2.0'), section('6.1.0'), section(null)],
+      'react',
+      '^19.0.0',
+      '19.2.7'
+    );
+    expect(kept.map(s => s.version)).toEqual(['19.2.0', null]);
+  });
+
+  it('keeps out-of-range sections when nothing is in range (whole-changelog fallback)', () => {
+    const sections = [section('0.5.0'), section('0.4.0')];
+    expect(dropForeignSections(sections, 'pkg', '^1.0.0', '1.2.0')).toEqual(sections);
+  });
+
+  it('skips the range check when the endpoints do not parse', () => {
+    const sections = [section('0.5.0')];
+    expect(dropForeignSections(sections, 'pkg', 'garbage', '1.2.0')).toEqual(sections);
   });
 });
 
