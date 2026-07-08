@@ -9,6 +9,7 @@ import { findChangelogs } from '../src/changelog-finder.js';
 import { summarizeChangelogs, getSemverType, getTokenUsage } from '../src/llm-summarizer.js';
 import { formatReport } from '../src/output-formatter.js';
 import { loadConfig, getApiKey, getGitHubToken, getModel, DEFAULT_MODEL, estimateCost } from '../src/config.js';
+import { openExtractionCache } from '../src/llm-cache.js';
 import { parseDependencyArg } from '../src/dependency-arg.js';
 import { createProgressReporter } from '../src/progress.js';
 import { createFileDebugLogger } from '../src/debug-logger.js';
@@ -53,8 +54,9 @@ program
   .option('-a, --all', 'Show complete changelogs instead of summaries (skips LLM summarization)')
   .option(
     '--max-lookback <n>',
-    'Caps the changelog data processed per dependency, controlling LLM cost for dependencies that are many versions behind. ' +
-      'Measured in chunks of ~8,000 characters; the newest changelog entries are kept and older ones beyond the cap are skipped. ' +
+    'Caps the changelog data sent to the LLM per dependency, controlling cost for dependencies that are many versions behind. ' +
+      'Measured in chunks of ~8,000 characters; the newest changelog entries are kept and older ones beyond the cap are skipped ' +
+      'unless previous runs already cached them (cached releases are included at no LLM cost). ' +
       'Raise it for more complete coverage of large upgrades, lower it to spend less.',
     parseMaxLookback,
     8
@@ -184,16 +186,27 @@ program
       changelogProgress.stop();
 
       if (apiKey && !options.all) {
+        // Extraction results are cached per release under the model's name
+        // (~/.dependency-news/cache — see src/llm-cache.ts for the layout and
+        // how to hack it), so runs with overlapping version ranges only pay
+        // for releases they haven't seen.
+        const cache = openExtractionCache({ model, debug: debugLogger });
         const summaryProgress = createProgressReporter(`🤖 Summarizing changes (with ${model})`, packagesWithChangelogs.length);
         const packagesWithSummaries = await summarizeChangelogs(packagesWithChangelogs, apiKey, model, {
           maxLookback: options.maxLookback,
           onProgress: name => summaryProgress.complete(name),
           debug: debugLogger,
+          cache,
         });
         summaryProgress.stop();
 
         console.log(formatReport(packagesWithSummaries, false));
-        
+
+        const cacheStats = cache.stats();
+        if (cacheStats.hits > 0) {
+          console.log(chalk.gray(`\n♻️  ${cacheStats.hits} release note section(s) served from cache`));
+        }
+
         // Display token usage from global tracker
         const tokenUsage = getTokenUsage();
         if (tokenUsage.totalTokens > 0) {

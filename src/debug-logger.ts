@@ -64,11 +64,7 @@ export function createFileDebugLogger(filePath: string): DebugLogger {
     }
   };
 
-  try {
-    write(render({ channel: 'debug-logger', message: 'Logger initialized' }));
-  } catch {
-    // If we can't even open the file, every later write will no-op too.
-  }
+  write(render({ channel: 'debug-logger', message: 'Logger initialized' }));
 
   const logger: DebugLogger = {
     log(entry) {

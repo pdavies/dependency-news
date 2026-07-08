@@ -103,14 +103,33 @@ export interface ChangeItem {
  * results are never presented as complete ones
  */
 export interface SummaryCoverage {
-  /** Changelog chunks attempted (after any lookback clamp) */
+  /**
+   * Changelog chunks attempted with the LLM this run, after the lookback
+   * clamp. Releases served from the extraction cache aren't counted, so a
+   * fully-cached package reports 0 without implying nothing was covered.
+   */
   totalChunks: number;
   /** Chunks whose LLM extraction failed; their changes are missing */
   failedChunks: number;
-  /** Oldest version whose changelog fell inside the lookback window */
+  /**
+   * Oldest release actually included. Cached releases can extend this past
+   * the lookback window, so it is not simply the window's lower edge.
+   */
   oldestVersionConsidered: string | null;
-  /** True when older changelog entries were skipped due to the lookback cap */
+  /**
+   * True when older changelog entries were actually excluded. The lookback
+   * cap bounds LLM spend, not coverage: releases beyond the window that are
+   * already cached still contribute, so this is only set when an uncached
+   * release had to be skipped.
+   */
   clampedByLookback: boolean;
+  /**
+   * Versions of included releases whose notes were larger than one chunk and
+   * therefore cut at the chunk limit — only the beginning was read, so their
+   * changes may be missing. null stands for an oversized section that had no
+   * parseable version.
+   */
+  truncatedVersions: (string | null)[];
 }
 
 export interface PackageWithSummary extends PackageWithChangelog {
